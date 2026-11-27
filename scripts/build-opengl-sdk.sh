@@ -142,6 +142,12 @@ if [ ! -x "$psdk/bin/prospero-clang" ]; then
     unzip -q "$work/payload-sdk.zip" -d "$work"
     rm -f -- "$work/payload-sdk.zip"
 fi
+# Arch Linux's flex emits `extern int fileno(FILE *);` in Mesa's generated
+# lexers, colliding with FreeBSD stdio.h's function-like macro `#define fileno(p)`.
+# The real `int fileno(FILE *);` prototype remains declared in stdio.h.
+if [ -f "$psdk/target/include/stdio.h" ]; then
+    sed -i '/^#define[[:space:]]\+fileno(p)/d' "$psdk/target/include/stdio.h"
+fi
 "$psdk/bin/prospero-clang" --version > /dev/null || die "the payload SDK's clang does not run (llvm-config?)"
 
 log "fetching ps5-opengl's pinned sources"
