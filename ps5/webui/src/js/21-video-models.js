@@ -24,7 +24,7 @@
       if (typeof vid.fps === 'number') $('fps').value = Math.max(4, Math.min(30, Math.round(vid.fps)));
     }
     summary();
-    var empty = $('stage').getElementsByClassName('empty')[0];
-    if (empty) text(empty, st.video ? 'Your video appears here.' : 'Your image appears here.');
+    var empty = $('stage').getElementsByClassName('empty-desc')[0] || $('stage').getElementsByClassName('empty')[0];
+    if (empty) text(empty, st.video ? 'Your video appears here.' : 'Enter a prompt above and select your style, then press Generate.');
   }
 

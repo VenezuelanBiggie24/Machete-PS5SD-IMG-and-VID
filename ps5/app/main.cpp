@@ -37,6 +37,7 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -196,6 +197,32 @@ ModelLibrary g_library{ "", "" };
 GalleryLabels g_labels{ "" };
 TagIndex g_tags{ "" };
 
+std::string internal_settings_path() {
+    struct stat st = {};
+    if (::stat("/data/PS5SD", &st) == 0 && S_ISDIR(st.st_mode)) {
+        return "/data/PS5SD/settings.json";
+    }
+    return "/data/MacheteAI/settings.json";
+}
+
+DownloaderConfig make_downloader_config() {
+    DownloaderConfig dl;
+    dl.models_dir         = kModels;
+    dl.loras_dir          = kLoras;
+    dl.upscalers_dir      = kUpscalers;
+    dl.presets_dir        = kPresets;
+    dl.queue_file         = std::string(kDir) + "/downloads.json";
+    dl.hf_token_file      = std::string(kDir) + "/hf-token.txt";
+    dl.civitai_token_file = std::string(kDir) + "/civitai-token.txt";
+    if (const char * v = std::getenv("PS5SD_DL_CONNECTIONS"); v != nullptr && std::atoi(v) > 0) {
+        dl.connections = std::atoi(v);
+    }
+    if (const char * v = std::getenv("PS5SD_DL_PIECE_MIB"); v != nullptr && std::atoi(v) > 0) {
+        dl.piece_mib = static_cast<unsigned>(std::atoi(v));
+    }
+    return dl;
+}
+
 void update_storage_paths() {
     auto & sm   = StorageManager::instance();
     kDir        = sm.base_dir();
@@ -222,6 +249,7 @@ void update_storage_paths() {
     g_labels.set_dir(kOutputs);
     g_tags.set_dir(kTags);
     FaceStudio::instance().init(sm.faces_dir(), sm.models_dir());
+    downloader_update_paths(make_downloader_config());
 }
 std::mutex         g_settings_mutex;  // the HTTP threads read and change g_settings
 AppSettings        g_settings;
@@ -501,22 +529,45 @@ void write_crash_report(const std::string & reason_text) {
 
 static std::atomic<bool> g_handling_crash{false};
 
-static void crash_signal_handler(int sig, siginfo_t * info, void *) {
+static void write_raw_crash_msg(const char * path, const char * msg, size_t len) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        size_t off = 0;
+        while (off < len) {
+            const ssize_t w = ::write(fd, msg + off, len - off);
+            if (w <= 0) {
+                break;
+            }
+            off += static_cast<size_t>(w);
+        }
+        ::close(fd);
+    }
+}
+
+static void crash_signal_handler(int sig, siginfo_t *, void *) {
     if (g_handling_crash.exchange(true)) {
         signal(sig, SIG_DFL);
         raise(sig);
         return;
     }
 
-    char detail[256];
-    if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE)) {
-        std::snprintf(detail, sizeof(detail), "%s (signal %d) at fault address %p",
-                      sig_name(sig), sig, info->si_addr);
-    } else {
-        std::snprintf(detail, sizeof(detail), "%s (signal %d)", sig_name(sig), sig);
+    // Strictly async-signal-safe write (no mutexes, streams, or heap allocation).
+    char msg[64] = "PS5SD fatal signal: ";
+    size_t pos   = 20;
+    if (sig >= 10) {
+        msg[pos++] = static_cast<char>('0' + (sig / 10) % 10);
     }
+    msg[pos++] = static_cast<char>('0' + (sig % 10));
+    msg[pos++] = '\n';
 
-    write_crash_report(detail);
+    write_raw_crash_msg(kHomebrewCrashLog, msg, pos);
+    if (!kCrashLog.empty()) {
+        write_raw_crash_msg(kCrashLog.c_str(), msg, pos);
+    }
+    write_raw_crash_msg("/dev/stderr", msg, pos);
 
     signal(sig, SIG_DFL);
     raise(sig);
@@ -539,6 +590,17 @@ static void crash_terminate_handler() {
     } catch (...) {
         reason = "Uncaught unknown exception (type not derived from std::exception)";
     }
+
+    int64_t       at   = 0;
+    size_t        free = 0;
+    const int64_t pool = sceKernelGetDirectMemorySize();
+    sceKernelAvailableDirectMemorySize(0, pool, 2 * 1024 * 1024, &at, &free);
+    struct ps5_heap_stats heap = {};
+    ps5_heap_stats(&heap);
+    char mem_buf[192];
+    std::snprintf(mem_buf, sizeof(mem_buf), " (pool free %.2f/%.2f GiB, cpu heap %.2f GiB, peak %.2f)",
+                  free / kGiB, pool / kGiB, heap.mapped_bytes / kGiB, heap.peak_bytes / kGiB);
+    reason += mem_buf;
 
     write_crash_report(reason);
 
@@ -601,9 +663,9 @@ void quit_if_asked() {
         g_quit_requested = true;
         asked            = clock::now();
         std::printf("ps5sd: quit requested\n");
-        // Downloads stop where they are (the queue keeps what is on disk) and
-        // carry on at the next start; the quit does not wait for them.
+        // Downloads and Telegram companion stop where they are; quit does not wait for downloads.
         downloader_stop();
+        CompanionBot::instance().stop();
         if (g_server_started && !g_server_done) {
             set_phase("Stopping the server");
             sd_server_terminate();
@@ -901,10 +963,6 @@ bool server_plan(ServerPlan & plan, std::string & error) {
         }
         extra      = kept;
         model_args = entry.args;
-        if (g_settings.face_studio_enabled && FaceStudio::instance().has_reference_face()) {
-            std::string dummy_prompt;
-            FaceStudio::instance().inject_face_parameters(model_args, dummy_prompt);
-        }
         plan.id    = entry.id;
         plan.name  = entry.name;
     }
@@ -1419,6 +1477,8 @@ void load_settings() {
         std::printf("ps5sd: %s: %s; using the defaults\n", kSettings.c_str(), error.c_str());
     }
     g_status.set_tv_images(g_settings.tv_images);
+    g_status.set_ui_settings(g_settings.screensaver_mode, g_settings.screensaver_timeout_s,
+                             static_cast<float>(g_settings.thermal_warn_temp));
     g_console.set_fan(g_settings.fan, g_settings.fan_target);
 }
 
@@ -1494,30 +1554,103 @@ bool set_api_key(bool on, std::string & error) {
     return true;
 }
 
+namespace {
+
+std::string tg_html_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
+bool tg_is_digits(const std::string & s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_video_model_id(const std::string & id) {
+    std::string low = id;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return low.find("wan") != std::string::npos ||
+           low.find("video") != std::string::npos ||
+           low.find("ltx") != std::string::npos;
+}
+
+std::string json_error_text(const nlohmann::json & pj) {
+    if (!pj.is_object() || !pj.contains("error")) {
+        return "unknown error";
+    }
+    const auto & e = pj["error"];
+    if (e.is_string()) {
+        return e.get<std::string>();
+    }
+    if (e.is_object()) {
+        return e.value("message", e.dump());
+    }
+    return e.dump();
+}
+
+std::mutex  g_companion_job_mutex;
+std::string g_companion_active_job;
+
+void set_companion_active_job(const std::string & id) {
+    std::lock_guard<std::mutex> lock(g_companion_job_mutex);
+    g_companion_active_job = id;
+}
+
+std::string get_companion_active_job() {
+    std::lock_guard<std::mutex> lock(g_companion_job_mutex);
+    return g_companion_active_job;
+}
+
+}  // namespace
+
 std::string get_companion_status_text() {
-    auto snap = g_status.snapshot();
+    const auto snap = g_status.snapshot();
+    float warn_temp = 80.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mutex);
+        warn_temp = static_cast<float>(g_settings.thermal_warn_temp);
+    }
     std::ostringstream ss;
-    ss << "<b>PlayStation 5 • Telemetria y Estado</b>\n"
-       << "━━━━━━━━━━━━━━━━━━━━━━\n"
-       << "<b>Fase del Sistema:</b> <code>" << snap.phase << (snap.detail.empty() ? "" : ": " + snap.detail) << "</code>\n"
-       << "<b>Modelo en Memoria:</b> <code>" << (snap.model.empty() ? "(en espera / ninguno)" : snap.model) << "</code>\n";
+    ss << "<b>PlayStation 5 Telemetry &amp; Status</b>\n"
+       << "------------------------\n"
+       << "<b>Phase:</b> <code>" << tg_html_escape(snap.phase)
+       << (snap.detail.empty() ? "" : ": " + tg_html_escape(snap.detail)) << "</code>\n"
+       << "<b>Loaded Model:</b> <code>"
+       << (snap.model.empty() ? "(standby / none)" : tg_html_escape(snap.model)) << "</code>\n";
     if (!std::isnan(snap.console.soc_c)) {
-        ss << "<b>Temperatura APU/SoC:</b> <code>" << static_cast<int>(std::round(snap.console.soc_c)) << " °C</code>"
-           << (snap.console.soc_c >= 80.0f ? " (ALERTA TERMICA)" : " (Segura)") << "\n";
+        ss << "<b>APU/SoC Temp:</b> <code>" << static_cast<int>(std::round(snap.console.soc_c)) << " C</code>"
+           << (snap.console.soc_c >= warn_temp ? " (THERMAL ALERT)" : " (Normal)") << "\n";
     }
     if (!std::isnan(snap.console.fan)) {
-        ss << "<b>Velocidad Ventilador:</b> <code>" << static_cast<int>(std::round(snap.console.fan * 100.0)) << " %</code>\n";
+        ss << "<b>Fan Speed:</b> <code>" << static_cast<int>(std::round(snap.console.fan * 100.0)) << " %</code>\n";
     }
     if (!std::isnan(snap.console.watts)) {
-        ss << "<b>Consumo Electrico:</b> <code>" << static_cast<int>(std::round(snap.console.watts)) << " W</code>\n";
+        ss << "<b>Power Draw:</b> <code>" << static_cast<int>(std::round(snap.console.watts)) << " W</code>\n";
     }
     if (snap.free_gib >= 0) {
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "<b>Memoria Libre:</b> <code>%.1f GiB</code>\n", snap.free_gib);
+        std::snprintf(buf, sizeof(buf), "<b>Free Direct Mem:</b> <code>%.1f GiB</code>\n", snap.free_gib);
         ss << buf;
     }
-    ss << "━━━━━━━━━━━━━━━━━━━━━━\n"
-       << "<i>Guardian Termico activo. Generador listo.</i>";
+    ss << "------------------------\n"
+       << "<i>State: " << tg_html_escape(snap.phase) << "</i>";
     return ss.str();
 }
 
@@ -1535,7 +1668,7 @@ static std::string get_companion_output() {
 }
 
 std::vector<std::string> get_companion_model_ids() {
-    auto entries = g_library.list();
+    const auto entries = g_library.list();
     std::vector<std::string> ids;
     ids.reserve(entries.size());
     for (const auto & e : entries) {
@@ -1545,34 +1678,35 @@ std::vector<std::string> get_companion_model_ids() {
 }
 
 std::string get_companion_models_text() {
-    std::string active = loaded_id();
-    auto entries = g_library.list();
+    const std::string active  = loaded_id();
+    const auto        entries = g_library.list();
     std::ostringstream ss;
-    ss << "<b>Modelos Instalados en tu PS5</b> (" << entries.size() << " disponibles)\n"
-       << "━━━━━━━━━━━━━━━━━━━━━━\n"
-       << "<b>Modelo activo actual:</b> <code>" << (active.empty() ? "(en espera / ninguno)" : active) << "</code>\n\n";
+    ss << "<b>Installed Models</b> (" << entries.size() << " available)\n"
+       << "------------------------\n"
+       << "<b>Active model:</b> <code>"
+       << (active.empty() ? "(standby / none)" : tg_html_escape(active)) << "</code>\n\n";
     int idx = 1;
     for (const auto & e : entries) {
-        bool is_video = e.id.find("wan") != std::string::npos || e.id.find("video") != std::string::npos || e.id.find("ltx") != std::string::npos;
-        ss << "  <b>" << idx++ << ".</b> <code>" << e.id << "</code> [" << (is_video ? "VIDEO" : "IMAGEN") << "]"
-           << (e.id == active ? " <b>(ACTIVO)</b>" : "") << "\n";
+        const bool is_video = is_video_model_id(e.id);
+        ss << "  <b>" << idx++ << ".</b> <code>" << tg_html_escape(e.id) << "</code> ["
+           << (is_video ? "VIDEO" : "IMAGE") << "]"
+           << (e.id == active ? " <b>(ACTIVE)</b>" : "") << "\n";
     }
-    ss << "━━━━━━━━━━━━━━━━━━━━━━\n"
-       << "<b>Para cambiar de modelo:</b>\nToca uno de los botones abajo o escribe el numero:";
+    ss << "------------------------\n"
+       << "Send <code>/switch &lt;number or id&gt;</code> or choose a model below.";
     return ss.str();
 }
 
 bool switch_companion_model(const std::string & input_id, std::string & error) {
-    auto entries = g_library.list();
+    const auto entries = g_library.list();
     std::string target_id = input_id;
 
-    // Check if input starts with a 1-based number (e.g. "1", "1. SDXL Base")
-    char * end = nullptr;
-    long num = std::strtol(input_id.c_str(), &end, 10);
-    if (end != input_id.c_str() && num >= 1 && num <= static_cast<long>(entries.size())) {
-        target_id = entries[static_cast<size_t>(num - 1)].id;
+    if (tg_is_digits(input_id)) {
+        const long num = std::strtol(input_id.c_str(), nullptr, 10);
+        if (num >= 1 && num <= static_cast<long>(entries.size())) {
+            target_id = entries[static_cast<size_t>(num - 1)].id;
+        }
     } else {
-        // Case-insensitive lookup and substring matching
         std::string lower_in = input_id;
         std::transform(lower_in.begin(), lower_in.end(), lower_in.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
@@ -1585,7 +1719,7 @@ bool switch_companion_model(const std::string & input_id, std::string & error) {
             });
             if (lower_e == lower_in) {
                 target_id = e.id;
-                matched = true;
+                matched   = true;
                 break;
             }
         }
@@ -1597,7 +1731,6 @@ bool switch_companion_model(const std::string & input_id, std::string & error) {
                 });
                 if (lower_e.find(lower_in) != std::string::npos || lower_in.find(lower_e) != std::string::npos) {
                     target_id = e.id;
-                    matched = true;
                     break;
                 }
             }
@@ -1605,7 +1738,7 @@ bool switch_companion_model(const std::string & input_id, std::string & error) {
     }
 
     std::string out;
-    int status = ask_switch(target_id, out);
+    const int status = ask_switch(target_id, out);
     if (status == 200 || status == 202) {
         error = target_id;
         return true;
@@ -1614,29 +1747,33 @@ bool switch_companion_model(const std::string & input_id, std::string & error) {
     return false;
 }
 
-std::string companion_generate(const std::string & prompt, const CompanionParams & params, std::string & error) {
-    std::string active = loaded_id();
+std::string companion_generate(const std::string & prompt, bool want_video, const CompanionParams & params,
+                               std::string & active_job_out, std::string & error) {
+    active_job_out.clear();
+    const std::string active = loaded_id();
     if (active.empty()) {
-        error = "No model is loaded on the PS5. Please select a model with /models first.";
+        error = "No model is loaded on the PS5. Pick one with /models first.";
         return "";
     }
+
+    const bool model_is_video = is_video_model_id(active);
+    if (want_video && !model_is_video) {
+        error = "Active model (" + active + ") generates images, not video. Switch to a video model with /models first.";
+        return "";
+    }
+    if (!want_video && model_is_video) {
+        error = "Active model (" + active + ") is a video model. Use /vid <prompt> or switch to an image model with /models.";
+        return "";
+    }
+    const bool is_video = want_video || model_is_video;
 
     int port = g_server_port.load();
     if (port <= 0) {
         port = g_status.snapshot().port;
     }
     if (port <= 0) {
-        port = 7860;
+        port = kPort;
     }
-
-    std::string lower_active = active;
-    std::transform(lower_active.begin(), lower_active.end(), lower_active.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-
-    bool is_video = (lower_active.find("wan") != std::string::npos ||
-                     lower_active.find("video") != std::string::npos ||
-                     lower_active.find("ltx") != std::string::npos);
 
     std::string api_key;
     {
@@ -1646,176 +1783,382 @@ std::string companion_generate(const std::string & prompt, const CompanionParams
 
     set_companion_output("");
 
-    if (is_video) {
-        nlohmann::json body;
-        body["prompt"]          = prompt;
-        body["negative_prompt"] = "";
-        body["width"]           = params.width;
-        body["height"]          = params.height;
-        body["seed"]            = -1;
-        body["video_frames"]    = params.frames;
-        body["fps"]             = 16;
-        body["sample_params"]["sample_steps"] = params.steps;
-        body["sample_params"]["guidance"]["txt_cfg"] = params.cfg;
-        body["preview"]         = "proj";
-        body["output_format"]   = "webm";
+    nlohmann::json body;
+    body["prompt"]           = prompt;
+    body["negative_prompt"]  = "";
+    body["seed"]             = -1;
+    body["preview"]          = "proj";
+    body["preview_interval"] = 1;
 
-        HttpClient client;
-        client.set_timeout(30);
-
-        Url url;
-        if (!parse_url("http://127.0.0.1:" + std::to_string(port) + "/sdcpp/v1/vid_gen", url)) {
-            error = "Internal URL error";
-            return "";
-        }
-
-        HttpHeaders headers;
-        headers.emplace_back("Content-Type", "application/json");
-        if (!api_key.empty()) {
-            headers.emplace_back("Authorization", "Bearer " + api_key);
-        }
-
-        HttpResponse res;
-        std::string resp_body, req_err;
-        const auto on_body = [&](const char * b, size_t n) {
-            resp_body.append(b, n);
-            return true;
-        };
-
-        if (!client.request("POST", url, headers, body.dump(), [](const HttpResponse &) { return true; }, on_body, res, req_err) ||
-            res.status != 202) {
-            error = "Video request failed (" + std::to_string(res.status) + "): " + (req_err.empty() ? resp_body : req_err);
-            return "";
-        }
-
-        auto j = nlohmann::json::parse(resp_body, nullptr, false);
-        if (!j.is_object() || !j.contains("id")) {
-            error = "Invalid video job response: " + resp_body;
-            return "";
-        }
-        std::string job_id = j["id"].get<std::string>();
-
-        Url poll_url;
-        parse_url("http://127.0.0.1:" + std::to_string(port) + "/sdcpp/v1/jobs/" + job_id, poll_url);
-
-        for (int i = 0; i < 300; ++i) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-            std::string poll_resp;
-            HttpResponse poll_res;
-            const auto on_poll_body = [&](const char * b, size_t n) {
-                poll_resp.append(b, n);
-                return true;
-            };
-
-            if (client.request("GET", poll_url, headers, "", [](const HttpResponse &) { return true; }, on_poll_body, poll_res, req_err) &&
-                poll_res.status == 200) {
-                auto pj = nlohmann::json::parse(poll_resp, nullptr, false);
-                if (pj.is_object() && pj.contains("status")) {
-                    std::string st = pj["status"].get<std::string>();
-                    if (st == "completed") {
-                        std::string out = get_companion_output();
-                        if (out.empty()) {
-                            out = g_status.snapshot().result;
-                        }
-                        if (out.empty()) {
-                            error = "Video generation completed but output file not found.";
-                            return "";
-                        }
-                        return out;
-                    } else if (st == "failed" || st == "cancelled") {
-                        error = "Video generation " + st + ": " + pj.value("error", "unknown error");
-                        return "";
-                    }
-                }
-            }
-        }
-        error = "Video generation timed out after 10 minutes.";
-        return "";
-    } else {
-        nlohmann::json body;
-        body["prompt"]          = prompt;
-        body["negative_prompt"] = "";
-        body["width"]           = params.width;
-        body["height"]          = params.height;
-        body["steps"]           = params.steps;
-        body["cfg_scale"]       = params.cfg;
-        body["seed"]            = -1;
-
-        HttpClient client;
-        client.set_timeout(360);
-
-        Url url;
-        if (!parse_url("http://127.0.0.1:" + std::to_string(port) + "/sdapi/v1/txt2img", url)) {
-            error = "Internal URL error";
-            return "";
-        }
-
-        HttpHeaders headers;
-        headers.emplace_back("Content-Type", "application/json");
-        if (!api_key.empty()) {
-            headers.emplace_back("Authorization", "Bearer " + api_key);
-        }
-
-        HttpResponse res;
-        std::string resp_body, req_err;
-        const auto on_body = [&](const char * b, size_t n) {
-            if (resp_body.size() + n <= (10u << 20)) {
-                resp_body.append(b, n);
-            }
-            return true;
-        };
-
-        if (!client.request("POST", url, headers, body.dump(), [](const HttpResponse &) { return true; }, on_body, res, req_err) ||
-            res.status != 200) {
-            error = "Generation failed (" + std::to_string(res.status) + "): " + (req_err.empty() ? resp_body : req_err);
-            return "";
-        }
-
-        std::string out = get_companion_output();
-        if (out.empty()) {
-            out = g_status.snapshot().result;
-        }
-        if (out.empty() && !resp_body.empty()) {
-            try {
-                auto j = nlohmann::json::parse(resp_body, nullptr, false);
-                if (j.is_object() && j.contains("images") && j["images"].is_array() && !j["images"].empty()) {
-                    std::string in = j["images"][0].get<std::string>();
-                    std::string png, png_err;
-                    nlohmann::json tmp;
-                    tmp["image"] = in;
-                    if (png_from_json(tmp.dump(), png, png_err) && !png.empty()) {
-                        mkdir(kOutputs.c_str(), 0777);
-                        std::string fb_path = output_path();
-                        std::ofstream f(fb_path, std::ios::binary | std::ios::trunc);
-                        if (f.is_open()) {
-                            f.write(png.data(), static_cast<std::streamsize>(png.size()));
-                            f.close();
-                            out = fb_path;
-                            set_companion_output(out);
-                            g_status.set_result(out);
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
-        if (out.empty()) {
-            error = "Generation completed but output image path was not captured.";
-            return "";
-        }
-        return out;
+    if (params.has_custom_size) {
+        body["width"]  = params.width;
+        body["height"] = params.height;
     }
+    if (params.has_custom_steps) {
+        body["sample_params"]["sample_steps"] = params.steps;
+    }
+    if (params.has_custom_cfg) {
+        body["sample_params"]["guidance"]["txt_cfg"] = params.cfg;
+    }
+    if (!params.lora.empty()) {
+        body["lora"] = nlohmann::json::array({ { { "path", params.lora }, { "multiplier", 1.0 } } });
+    }
+
+    if (is_video) {
+        if (params.has_custom_frames) {
+            body["video_frames"] = params.frames;
+        }
+        body["fps"]           = 16;
+        body["output_format"] = "webm";
+    } else {
+        body["batch_count"]   = 1;
+        body["output_format"] = "png";
+    }
+
+    HttpClient client;
+    client.set_timeout(30);
+
+    Url url;
+    const std::string endpoint = is_video ? "/sdcpp/v1/vid_gen" : "/sdcpp/v1/img_gen";
+    if (!parse_url("http://127.0.0.1:" + std::to_string(port) + endpoint, url)) {
+        error = "Internal URL error";
+        return "";
+    }
+
+    HttpHeaders headers;
+    headers.emplace_back("Content-Type", "application/json");
+    if (!api_key.empty()) {
+        headers.emplace_back("Authorization", "Bearer " + api_key);
+    }
+
+    HttpResponse res;
+    std::string  resp_body, req_err;
+    const auto   on_body = [&](const char * b, size_t n) {
+        if (resp_body.size() + n <= (2u << 20)) {
+            resp_body.append(b, n);
+        }
+        return true;
+    };
+
+    if (!client.request("POST", url, headers, body.dump(), [](const HttpResponse &) { return true; }, on_body, res, req_err) ||
+        res.status != 202) {
+        error = std::string(is_video ? "Video" : "Image") + " request failed (" + std::to_string(res.status) + "): " +
+                (req_err.empty() ? resp_body : req_err);
+        return "";
+    }
+
+    const nlohmann::json j = nlohmann::json::parse(resp_body, nullptr, false);
+    if (!j.is_object() || !j.contains("id") || !j["id"].is_string()) {
+        error = "Invalid job response: " + resp_body;
+        return "";
+    }
+    const std::string job_id = j["id"].get<std::string>();
+    active_job_out = job_id;
+    set_companion_active_job(job_id);
+
+    Url poll_url;
+    parse_url("http://127.0.0.1:" + std::to_string(port) + "/sdcpp/v1/jobs/" + job_id, poll_url);
+
+    const int max_polls = is_video ? 750 : 300;
+    for (int i = 0; i < max_polls; ++i) {
+        if (g_quit_requested || g_restart) {
+            set_companion_active_job("");
+            error = "Interrupted by server shutdown or model switch.";
+            return "";
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+
+        std::string  poll_resp;
+        std::string  poll_err;
+        HttpResponse poll_res;
+        const auto   on_poll_body = [&](const char * b, size_t n) {
+            if (poll_resp.size() + n <= (12u << 20)) {
+                poll_resp.append(b, n);
+            }
+            return true;
+        };
+
+        if (client.request("GET", poll_url, headers, "", [](const HttpResponse &) { return true; },
+                           on_poll_body, poll_res, poll_err) &&
+            poll_res.status == 200) {
+            const nlohmann::json pj = nlohmann::json::parse(poll_resp, nullptr, false);
+            if (!pj.is_object() || !pj.contains("status") || !pj["status"].is_string()) {
+                continue;
+            }
+            const std::string st = pj["status"].get<std::string>();
+            if (st == "completed") {
+                set_companion_active_job("");
+                std::string out = pj.value("output_path", "");
+                if (out.empty() && pj.contains("result") && pj["result"].is_object()) {
+                    out = pj["result"].value("output_path", "");
+                }
+                if (out.empty()) {
+                    out = get_companion_output();
+                }
+                if (out.empty() && !is_video) {
+                    const std::string snap_res = g_status.snapshot().result;
+                    if (!snap_res.empty()) {
+                        out = snap_res;
+                    }
+                }
+                if (!is_video && out.empty() && pj.contains("result") && pj["result"].is_object() &&
+                    pj["result"].contains("images") && pj["result"]["images"].is_array() &&
+                    !pj["result"]["images"].empty() && pj["result"]["images"][0].is_object()) {
+                    const std::string b64 = pj["result"]["images"][0].value("b64_json", "");
+                    if (!b64.empty()) {
+                        nlohmann::json tmp = { { "image", b64 } };
+                        std::string    png, png_err;
+                        if (png_from_json(tmp.dump(), png, png_err) && !png.empty()) {
+                            mkdir(kOutputs.c_str(), 0777);
+                            const std::string fb_path = output_path();
+                            std::ofstream     f(fb_path, std::ios::binary | std::ios::trunc);
+                            if (f.is_open()) {
+                                f.write(png.data(), static_cast<std::streamsize>(png.size()));
+                                f.close();
+                                out = fb_path;
+                                set_companion_output(out);
+                                g_status.set_result(out, prompt);
+                            }
+                        }
+                    }
+                }
+                if (out.empty()) {
+                    error = std::string(is_video ? "Video" : "Image") +
+                            " generation completed but output file path was not captured.";
+                    return "";
+                }
+                return out;
+            }
+            if (st == "failed" || st == "cancelled") {
+                set_companion_active_job("");
+                error = std::string(is_video ? "Video" : "Image") + " generation " + st + ": " + json_error_text(pj);
+                return "";
+            }
+        }
+    }
+
+    set_companion_active_job("");
+    error = is_video ? "Video generation timed out after 25 minutes." : "Image generation timed out after 10 minutes.";
+    return "";
+}
+
+bool companion_turbo(CompanionParams & params, std::string & summary) {
+    const std::string active = loaded_id();
+    const auto        entries = g_library.list();
+
+    std::string active_low = active;
+    std::transform(active_low.begin(), active_low.end(), active_low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    const bool is_vid = is_video_model_id(active);
+
+    auto lower_str = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+
+    // First look for an installed fast LoRA compatible with the active model family.
+    if (!kLoras.empty() && !active.empty()) {
+        DIR * d = opendir(kLoras.c_str());
+        if (d) {
+            std::vector<std::string> matches;
+            struct dirent * ent = nullptr;
+            while ((ent = readdir(d)) != nullptr) {
+                if (ent->d_name[0] == '.') {
+                    continue;
+                }
+                const std::string fname = ent->d_name;
+                const std::string low   = lower_str(fname);
+                const bool fast_name = low.find("turbo") != std::string::npos ||
+                                       low.find("lightning") != std::string::npos ||
+                                       low.find("lcm") != std::string::npos ||
+                                       low.find("hyper") != std::string::npos ||
+                                       low.find("causvid") != std::string::npos ||
+                                       low.find("fast") != std::string::npos;
+                if (!fast_name) {
+                    continue;
+                }
+                bool family_ok = false;
+                if (is_vid && (low.find("wan") != std::string::npos || low.find("causvid") != std::string::npos)) {
+                    family_ok = true;
+                } else if (active_low.find("sdxl") != std::string::npos && low.find("sdxl") != std::string::npos) {
+                    family_ok = true;
+                } else if (active_low.find("flux") != std::string::npos && low.find("flux") != std::string::npos) {
+                    family_ok = true;
+                } else if ((active_low.find("sd15") != std::string::npos || active_low.find("sd1.5") != std::string::npos) &&
+                           (low.find("sd15") != std::string::npos || low.find("lcm") != std::string::npos)) {
+                    family_ok = true;
+                } else if (low.find("wan") == std::string::npos && low.find("sdxl") == std::string::npos &&
+                           low.find("flux") == std::string::npos) {
+                    family_ok = !is_vid;
+                }
+                if (family_ok) {
+                    matches.push_back(fname);
+                }
+            }
+            closedir(d);
+            if (!matches.empty()) {
+                std::sort(matches.begin(), matches.end());
+                params.lora              = matches.front();
+                params.steps             = is_vid ? 4 : 6;
+                params.cfg               = 1.0f;
+                params.has_custom_steps  = true;
+                params.has_custom_cfg    = true;
+                summary = "Turbo mode armed using LoRA <code>" + tg_html_escape(params.lora) + "</code> (" +
+                          std::to_string(params.steps) + " steps, CFG 1.0).";
+                return true;
+            }
+        }
+    }
+
+    // Check if the loaded model is already a fast preset.
+    auto is_fast_id = [&](const std::string & id) {
+        const std::string l = lower_str(id);
+        return l.find("turbo") != std::string::npos || l.find("lightning") != std::string::npos ||
+               l.find("schnell") != std::string::npos || l.find("fast") != std::string::npos;
+    };
+
+    if (!active.empty() && is_fast_id(active)) {
+        params.lora.clear();
+        params.has_custom_steps = false;
+        params.has_custom_cfg   = false;
+        summary = "Active model <code>" + tg_html_escape(active) +
+                  "</code> is already a fast preset. Cleared custom overrides so fast defaults apply.";
+        return true;
+    }
+
+    // Look for an installed fast preset matching image or video mode.
+    for (const auto & e : entries) {
+        if (is_fast_id(e.id) && is_video_model_id(e.id) == is_vid) {
+            std::string sw_out;
+            const int st = ask_switch(e.id, sw_out);
+            if (st == 200 || st == 202) {
+                params.lora.clear();
+                params.has_custom_steps = false;
+                params.has_custom_cfg   = false;
+                summary = "Switching to fast preset <code>" + tg_html_escape(e.id) + "</code>...";
+                return true;
+            }
+        }
+    }
+
+    summary = "No fast preset or turbo/lightning LoRA is installed. Download one in Models -&gt; Catalog or LoRAs.";
+    return false;
+}
+
+std::vector<std::string> companion_gallery() {
+    struct Entry {
+        std::string path;
+        time_t      mtime;
+    };
+    std::vector<Entry> items;
+    if (kOutputs.empty()) {
+        return {};
+    }
+    DIR * d = opendir(kOutputs.c_str());
+    if (!d) {
+        return {};
+    }
+    struct dirent * dir = nullptr;
+    while ((dir = readdir(d)) != nullptr) {
+        if (dir->d_name[0] == '.') {
+            continue;
+        }
+        const std::string name = dir->d_name;
+        std::string low = name;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto has_ext = [&](const std::string & ext) {
+            return low.size() > ext.size() && low.compare(low.size() - ext.size(), ext.size(), ext) == 0;
+        };
+        if (!(has_ext(".png") || has_ext(".jpg") || has_ext(".jpeg") ||
+              has_ext(".mp4") || has_ext(".webm") || has_ext(".webp") || has_ext(".avi"))) {
+            continue;
+        }
+        const std::string full = kOutputs + "/" + name;
+        struct stat       st   = {};
+        if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            items.push_back({ full, st.st_mtime });
+        }
+    }
+    closedir(d);
+
+    std::sort(items.begin(), items.end(), [](const Entry & a, const Entry & b) {
+        if (a.mtime != b.mtime) {
+            return a.mtime > b.mtime;
+        }
+        return a.path > b.path;
+    });
+
+    std::vector<std::string> out;
+    out.reserve(items.size());
+    for (const auto & it : items) {
+        out.push_back(it.path);
+    }
+    return out;
+}
+
+bool companion_cancel(const std::string & job_id) {
+    int port = g_server_port.load();
+    if (port <= 0) {
+        port = kPort;
+    }
+    std::string api_key;
+    {
+        std::lock_guard<std::mutex> lock(g_key_mutex);
+        api_key = g_api_key;
+    }
+    const std::string target_job = !job_id.empty() ? job_id : get_companion_active_job();
+
+    HttpClient client;
+    client.set_timeout(10);
+    HttpHeaders headers;
+    headers.emplace_back("Content-Type", "application/json");
+    if (!api_key.empty()) {
+        headers.emplace_back("Authorization", "Bearer " + api_key);
+    }
+
+    auto post_cancel = [&](const std::string & path) {
+        Url u;
+        if (!parse_url("http://127.0.0.1:" + std::to_string(port) + path, u)) {
+            return false;
+        }
+        HttpResponse res;
+        std::string  rb, rerr;
+        const bool   ok = client.request("POST", u, headers, "{}", [](const HttpResponse &) { return true; },
+                                         [&](const char * b, size_t n) { rb.append(b, n); return true; }, res, rerr);
+        return ok && (res.status == 200 || res.status == 202);
+    };
+
+    if (!target_job.empty() && post_cancel("/sdcpp/v1/jobs/" + target_job + "/cancel")) {
+        return true;
+    }
+    return post_cancel("/ps5sd/v1/jobs/cancel");
 }
 
 void start_companion_bot() {
-    if (g_settings.telegram_enabled && !g_settings.telegram_token.empty()) {
+    bool        enabled = false;
+    std::string token;
+    std::string chat_id;
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mutex);
+        enabled = g_settings.telegram_enabled;
+        token   = g_settings.telegram_token;
+        chat_id = g_settings.telegram_chat_id;
+    }
+    if (enabled && !token.empty()) {
         CompanionBot::instance().start(
-            g_settings.telegram_token,
-            g_settings.telegram_chat_id,
+            token,
+            chat_id,
             companion_generate,
             get_companion_status_text,
             get_companion_models_text,
             switch_companion_model,
-            get_companion_model_ids
+            get_companion_model_ids,
+            companion_turbo,
+            companion_gallery,
+            companion_cancel
         );
     }
 }
@@ -1939,7 +2282,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         out    = models_json(g_library, active.empty() ? "" : active[0], loaded_id(), g_switching, g_standby && !g_switching);
         status = 200;
     } else if (m == "POST" && p == "models/active") {
-        const std::string id = id_from_json(std::string(body, body_len));
+        const std::string id = body ? id_from_json(std::string(body, body_len)) : std::string();
         if (id.empty()) {
             out    = error_json("the body must be {\"id\": \"<model id>\"}");
             status = 400;
@@ -1952,7 +2295,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
     } else if (m == "GET" && p == "info") {
         out    = info_json(get_app_version(), sd_version(), sd_commit(), get_app_build());
         status = 200;
-    } else if (m == "GET" && (p == "app/icon" || p == "app/icon.png")) {
+    } else if (m == "GET" && (p == "icon" || p == "icon.png" || p == "app/icon" || p == "app/icon.png")) {
         for (const char * icon_path : { "/app0/sce_sys/icon0.png", "sce_sys/icon0.png", "ps5/app/sce_sys/icon0.png" }) {
             std::ifstream file(icon_path, std::ios::binary);
             if (file.is_open()) {
@@ -1962,15 +2305,20 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
                     *out_body = static_cast<char *>(std::malloc(data.size()));
                     if (*out_body != nullptr) {
                         std::memcpy(*out_body, data.data(), data.size());
-                        *out_len = data.size();
+                        *out_len      = data.size();
+                        *content_type = "image/png";
+                        return 200;
                     }
-                    *content_type = "image/png";
-                    return 200;
+                    out    = error_json("out of memory");
+                    status = 500;
+                    break;
                 }
             }
         }
-        out    = error_json("icon not found");
-        status = 404;
+        if (status == 0) {
+            out    = error_json("icon not found");
+            status = 404;
+        }
     } else if (m == "GET" && p == "storage/devices") {
         auto devs = StorageManager::instance().list_devices();
         nlohmann::json arr = nlohmann::json::array();
@@ -1988,12 +2336,43 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         out    = arr.dump();
         status = 200;
     } else if (m == "POST" && p == "storage/select") {
-        const nlohmann::json j = nlohmann::json::parse(body != nullptr ? std::string(body, body_len) : std::string(), nullptr, false);
-        std::string mount = j.is_object() && j.contains("mount") && j["mount"].is_string() ? j["mount"].get<std::string>() : "";
+        const nlohmann::json j = nlohmann::json::parse(
+            body != nullptr ? std::string(body, body_len) : std::string(), nullptr, false);
+        const std::string mount = j.is_object() && j.contains("mount") && j["mount"].is_string()
+                                      ? j["mount"].get<std::string>()
+                                      : "";
         std::string err;
         if (StorageManager::instance().set_active_storage(mount, err)) {
-            update_storage_paths();
-            out    = nlohmann::json{ { "ok", true }, { "base_dir", StorageManager::instance().base_dir() } }.dump();
+            AppSettings next;
+            {
+                std::lock_guard<std::mutex> lock(g_settings_mutex);
+                const bool is_usb             = (mount.rfind("/mnt/usb", 0) == 0);
+                g_settings.usb_storage_enabled = is_usb;
+                g_settings.usb_mount           = is_usb ? mount : "";
+                next                           = g_settings;
+                update_storage_paths();
+            }
+            for (const std::string & dir : { kDir, kModels, kLoras, kEmbeddings, kPresets, kUpscalers, kOutputs, kTags,
+                                             StorageManager::instance().faces_dir() }) {
+                if (!dir.empty()) {
+                    mkdir(dir.c_str(), 0777);
+                }
+            }
+            save_settings(next);
+            const std::string int_settings = internal_settings_path();
+            if (int_settings != kSettings) {
+                const std::string tmp = int_settings + ".tmp";
+                std::ofstream     out_f(tmp, std::ios::binary | std::ios::trunc);
+                if (out_f) {
+                    out_f << settings_json(next) << "\n";
+                    out_f.close();
+                    std::rename(tmp.c_str(), int_settings.c_str());
+                }
+            }
+            g_switching      = true;
+            g_switch_pending = true;
+            out    = nlohmann::json{ { "ok", true }, { "base_dir", StorageManager::instance().base_dir() },
+                                     { "restarting", true } }.dump();
             status = 200;
         } else {
             out    = error_json(err);
@@ -2003,58 +2382,99 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         out    = FaceStudio::instance().status_json();
         status = 200;
     } else if (m == "POST" && p == "face/upload") {
-        std::string err;
-        if (FaceStudio::instance().set_reference_face(std::string(body, body_len), err)) {
-            out    = nlohmann::json{ { "ok", true }, { "has_face", true } }.dump();
-            status = 200;
-        } else {
-            out    = error_json(err);
+        if (!body || body_len == 0) {
+            out    = error_json("empty face image payload");
             status = 400;
+        } else {
+            std::string err;
+            if (FaceStudio::instance().set_reference_face(std::string(body, body_len), err)) {
+                out    = nlohmann::json{ { "ok", true }, { "has_face", true } }.dump();
+                status = 200;
+            } else {
+                out    = error_json(err);
+                status = 400;
+            }
         }
     } else if (m == "DELETE" && p == "face") {
         std::string err;
-        FaceStudio::instance().clear_reference_face(err);
-        out    = nlohmann::json{ { "ok", true }, { "has_face", false } }.dump();
-        status = 200;
+        if (FaceStudio::instance().clear_reference_face(err)) {
+            out    = nlohmann::json{ { "ok", true }, { "has_face", false } }.dump();
+            status = 200;
+        } else {
+            out    = error_json(err);
+            status = 500;
+        }
     } else if (m == "GET" && p == "face/image") {
-        std::ifstream in(FaceStudio::instance().face_path(), std::ios::binary);
+        const std::string fpath = FaceStudio::instance().face_path();
+        std::ifstream     in(fpath, std::ios::binary);
         if (in) {
-            std::ostringstream ss;
-            ss << in.rdbuf();
-            out           = ss.str();
-            *content_type = "image/png";
-            status        = 200;
+            std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!data.empty()) {
+                *out_body = static_cast<char *>(std::malloc(data.size()));
+                if (*out_body != nullptr) {
+                    std::memcpy(*out_body, data.data(), data.size());
+                    *out_len      = data.size();
+                    const char * mime = FaceStudio::detect_mime(data);
+                    *content_type     = mime ? mime : "application/octet-stream";
+                    return 200;
+                }
+                out    = error_json("out of memory");
+                status = 500;
+            } else {
+                out    = error_json("face reference file is empty");
+                status = 404;
+            }
         } else {
             out    = error_json("no face reference uploaded");
             status = 404;
         }
     } else if (m == "GET" && p == "companion/status") {
-        out    = nlohmann::json{
-            { "enabled", g_settings.telegram_enabled },
-            { "has_token", !g_settings.telegram_token.empty() },
-            { "running", CompanionBot::instance().is_running() }
+        bool        enabled = false;
+        bool        has_token = false;
+        bool        has_chat_id = false;
+        {
+            std::lock_guard<std::mutex> lock(g_settings_mutex);
+            enabled     = g_settings.telegram_enabled;
+            has_token   = !g_settings.telegram_token.empty();
+            has_chat_id = !g_settings.telegram_chat_id.empty();
+        }
+        out = nlohmann::json{
+            { "enabled", enabled },
+            { "has_token", has_token },
+            { "has_chat_id", has_chat_id },
+            { "running", CompanionBot::instance().is_running() },
+            { "healthy", CompanionBot::instance().is_healthy() },
+            { "last_error", CompanionBot::instance().last_error() }
         }.dump();
         status = 200;
     } else if (m == "POST" && p == "companion/send") {
-        try {
-            auto j = nlohmann::json::parse(std::string(body, body_len));
-            std::string file = j.value("file", "");
-            if (file.empty()) {
-                out = error_json("missing file parameter");
+        const nlohmann::json j = nlohmann::json::parse(
+            body != nullptr ? std::string(body, body_len) : std::string(), nullptr, false);
+        if (!j.is_object()) {
+            out    = error_json("invalid json");
+            status = 400;
+        } else {
+            const std::string file    = j.contains("file") && j["file"].is_string() ? j["file"].get<std::string>() : "";
+            const std::string caption = j.contains("caption") && j["caption"].is_string() ? j["caption"].get<std::string>() : "";
+            if (file.empty() || !gallery_name_ok(file)) {
+                out    = error_json("invalid or missing file name");
                 status = 400;
             } else {
-                std::string full_path = kOutputs + "/" + file;
-                std::string caption = j.value("caption", "");
-                bool ok = CompanionBot::instance().send_to_paired(full_path, caption);
-                out = nlohmann::json{
-                    { "ok", ok },
-                    { "message", ok ? "Sent to Telegram companion bot." : "Failed to send (bot not running or not paired)." }
-                }.dump();
-                status = ok ? 200 : 400;
+                const std::string full_path = kOutputs + "/" + file;
+                struct stat       st        = {};
+                if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                    out    = error_json("output file not found");
+                    status = 404;
+                } else {
+                    std::string err;
+                    const bool  ok = CompanionBot::instance().send_to_paired(full_path, caption, &err);
+                    out = nlohmann::json{
+                        { "ok", ok },
+                        { "message", ok ? "Sent to Telegram companion bot." : (err.empty() ? "Failed to send to Telegram." : err) }
+                    }.dump();
+                    status = ok ? 200 : 502;
+                }
             }
-        } catch (...) {
-            out = error_json("invalid json");
-            status = 400;
         }
     } else if (m == "GET" && p == "compat/sd-models") {
         out    = sd_models_json(g_library);
@@ -2070,7 +2490,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         // the other options do not apply here and are ignored. A1111 answers
         // once the model has loaded; this answers at once, and GET options
         // names the new model from then on.
-        const std::string checkpoint = checkpoint_from_options(std::string(body, body_len));
+        const std::string checkpoint = checkpoint_from_options(body ? std::string(body, body_len) : std::string());
         const std::string id         = checkpoint.empty() ? std::string() : checkpoint_id(g_library, checkpoint);
         if (checkpoint.empty()) {
             out    = "{}";
@@ -2090,30 +2510,45 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         out    = settings_json(g_settings);
         status = 200;
     } else if (m == "POST" && p == "settings") {
-        std::lock_guard<std::mutex> lock(g_settings_mutex);
-        AppSettings next = g_settings;
-        std::string error;
-        if (!apply_settings(body != nullptr ? std::string(body, body_len) : std::string(), next, error)) {
-            out    = error_json(error);
-            status = 400;
-        } else if (!save_settings(next)) {
-            out    = error_json(std::string("could not write ") + kSettings + ": " + std::strerror(errno));
-            status = 500;
-        } else {
-            g_settings = next;
-            g_status.set_tv_images(next.tv_images);
-            g_console.set_fan(next.fan, next.fan_target);
-            std::lock_guard<std::mutex> key_lock(g_key_mutex);
-            show_api_key(g_api_key, next);
-
-            if (next.telegram_enabled && !next.telegram_token.empty()) {
-                start_companion_bot();
-            } else if (!next.telegram_enabled) {
-                CompanionBot::instance().stop();
+        bool        tg_changed    = false;
+        bool        tg_should_run = false;
+        AppSettings next;
+        {
+            std::lock_guard<std::mutex> lock(g_settings_mutex);
+            const AppSettings prev = g_settings;
+            next                   = g_settings;
+            std::string error;
+            if (!apply_settings(body != nullptr ? std::string(body, body_len) : std::string(), next, error)) {
+                out    = error_json(error);
+                status = 400;
+            } else if (!save_settings(next)) {
+                out    = error_json(std::string("could not write ") + kSettings + ": " + std::strerror(errno));
+                status = 500;
+            } else {
+                g_settings = next;
+                g_status.set_tv_images(next.tv_images);
+                g_status.set_ui_settings(next.screensaver_mode, next.screensaver_timeout_s,
+                                         static_cast<float>(next.thermal_warn_temp));
+                g_console.set_fan(next.fan, next.fan_target);
+                {
+                    std::lock_guard<std::mutex> key_lock(g_key_mutex);
+                    show_api_key(g_api_key, next);
+                }
+                tg_should_run = next.telegram_enabled && !next.telegram_token.empty();
+                tg_changed = (prev.telegram_enabled != next.telegram_enabled) ||
+                             (prev.telegram_token != next.telegram_token) ||
+                             (prev.telegram_chat_id != next.telegram_chat_id);
+                out    = settings_json(next);
+                status = 200;
             }
-
-            out    = settings_json(next);
-            status = 200;
+        }
+        // Start/stop companion bot outside g_settings_mutex to avoid deadlocks or joining inside lock.
+        if (status == 200) {
+            if (!tg_should_run) {
+                CompanionBot::instance().stop();
+            } else if (tg_changed || !CompanionBot::instance().is_running()) {
+                start_companion_bot();
+            }
         }
     } else if (m == "GET" && p == "auth") {
         std::lock_guard<std::mutex> lock(g_key_mutex);
@@ -2423,6 +2858,85 @@ static bool is_png_path(const std::string & path) {
     return ext == ".png";
 }
 
+bool is_video_path(const std::string & path) {
+    auto ends = [&](const char * ext) {
+        const size_t el = std::strlen(ext);
+        if (path.size() <= el) {
+            return false;
+        }
+        std::string tail = path.substr(path.size() - el);
+        std::transform(tail.begin(), tail.end(), tail.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return tail == ext;
+    };
+    return ends(".webm") || ends(".mp4") || ends(".webp") || ends(".avi");
+}
+
+std::string video_thumb_for(const std::string & outputs_dir, const std::string & media_path) {
+    if (outputs_dir.empty() || media_path.empty()) {
+        return "";
+    }
+    const size_t slash = media_path.find_last_of("/\\");
+    const std::string fname = (slash != std::string::npos) ? media_path.substr(slash + 1) : media_path;
+    const std::string thumb = outputs_dir + "/.thumbs/" + fname + ".jpg";
+    struct stat       st    = {};
+    if (::stat(thumb.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        return thumb;
+    }
+    return "";
+}
+
+std::string read_png_prompt(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return "";
+    }
+    unsigned char sig[8] = {};
+    in.read(reinterpret_cast<char *>(sig), 8);
+    if (!in || sig[0] != 0x89 || sig[1] != 'P' || sig[2] != 'N' || sig[3] != 'G' ||
+        sig[4] != 0x0D || sig[5] != 0x0A || sig[6] != 0x1A || sig[7] != 0x0A) {
+        return "";
+    }
+    for (int chunk = 0; chunk < 32 && in; ++chunk) {
+        unsigned char hdr[8] = {};
+        in.read(reinterpret_cast<char *>(hdr), 8);
+        if (!in) {
+            break;
+        }
+        const uint32_t len = (uint32_t(hdr[0]) << 24) | (uint32_t(hdr[1]) << 16) |
+                             (uint32_t(hdr[2]) << 8) | uint32_t(hdr[3]);
+        const bool is_text = hdr[4] == 't' && hdr[5] == 'E' && hdr[6] == 'X' && hdr[7] == 't';
+        const bool is_iend = hdr[4] == 'I' && hdr[5] == 'E' && hdr[6] == 'N' && hdr[7] == 'D';
+        if (is_iend || len > (1u << 20)) {
+            break;
+        }
+        if (is_text && len > 11) {
+            std::string data(len, '\0');
+            in.read(&data[0], static_cast<std::streamsize>(len));
+            if (!in) {
+                break;
+            }
+            if (data.compare(0, 11, std::string("parameters\0", 11)) == 0) {
+                std::string p = data.substr(11);
+                for (const char * marker : { "\nNegative prompt:", "\nSteps:", ", SDCPP:" }) {
+                    const size_t cut = p.find(marker);
+                    if (cut != std::string::npos) {
+                        p.resize(cut);
+                    }
+                }
+                while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) {
+                    p.pop_back();
+                }
+                return p;
+            }
+            in.seekg(4, std::ios::cur);
+        } else {
+            in.seekg(static_cast<std::streamoff>(len) + 4, std::ios::cur);
+        }
+    }
+    return "";
+}
+
 extern "C" void sd_activity_job_end(int ok, const char * output_path) {
     log_memory("after a request");
     if (ok && g_job_size > g_largest_ok) {
@@ -2444,13 +2958,25 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
         set_phase("Generation failed", reason.empty() ? ("See " + kLog) : reason);
         return;
     }
-    // One path a line: every image of a batch, in order (patches/sdcpp/0059).
+    // One path a line: every image or video of a batch, in order.
     std::string        first;
     std::istringstream paths(output_path != nullptr ? output_path : "");
     for (std::string path; std::getline(paths, path);) {
         if (!path.empty()) {
-            if (is_png_path(path)) {
-                g_status.set_result(path);
+            const bool is_png = is_png_path(path);
+            const bool is_vid = is_video_path(path);
+            if (is_png || is_vid) {
+                std::string prompt_txt = is_png ? read_png_prompt(path) : std::string();
+                if (prompt_txt.empty()) {
+                    const size_t sl = path.find_last_of("/\\");
+                    const std::string fn = (sl != std::string::npos) ? path.substr(sl + 1) : path;
+                    std::ifstream pin(kOutputs + "/.thumbs/" + fn + ".txt");
+                    if (pin) {
+                        std::getline(pin, prompt_txt);
+                    }
+                }
+                const std::string thumb = is_vid ? video_thumb_for(kOutputs, path) : std::string();
+                g_status.set_result(path, prompt_txt, thumb, is_vid);
             }
             if (first.empty()) {
                 first = path;
@@ -2471,33 +2997,52 @@ void scan_initial_gallery() {
     if (kOutputs.empty()) return;
     DIR * d = opendir(kOutputs.c_str());
     if (!d) return;
-    std::vector<std::string> files;
+    struct ScanItem {
+        std::string path;
+        time_t      mtime;
+        bool        is_video;
+    };
+    std::vector<ScanItem> files;
     struct dirent * dir = nullptr;
     while ((dir = readdir(d)) != nullptr) {
         if (dir->d_name[0] == '.') continue;
         const std::string name = dir->d_name;
-        if (name.size() > 4) {
-            std::string ext = name.substr(name.size() - 4);
-            for (auto & c : ext) c = std::tolower(c);
-            if (ext == ".png" || ext == ".jpg" || ext == ".mp4") {
-                files.push_back(kOutputs + "/" + name);
-            } else if (name.size() > 5 && name.substr(name.size() - 5) == ".webm") {
-                files.push_back(kOutputs + "/" + name);
+        const std::string full = kOutputs + "/" + name;
+        const bool is_vid = is_video_path(name);
+        std::string low = name;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        auto has_ext = [&](const char * ext) {
+            const size_t el = std::strlen(ext);
+            return low.size() > el && low.compare(low.size() - el, el, ext) == 0;
+        };
+        if (is_vid || has_ext(".png") || has_ext(".jpg") || has_ext(".jpeg")) {
+            struct stat st = {};
+            if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                files.push_back({ full, st.st_mtime, is_vid });
             }
         }
     }
     closedir(d);
-    std::sort(files.begin(), files.end(), std::greater<std::string>());
-    for (const auto & f : files) {
-        std::string prompt;
-        const size_t slash = f.find_last_of("/\\");
-        const std::string fname = (slash != std::string::npos) ? f.substr(slash + 1) : f;
-        const std::string txt_file = kOutputs + "/.thumbs/" + fname + ".txt";
-        std::ifstream prompt_in(txt_file);
-        if (prompt_in.is_open()) {
-            std::getline(prompt_in, prompt);
+    std::sort(files.begin(), files.end(), [](const ScanItem & a, const ScanItem & b) {
+        if (a.mtime != b.mtime) {
+            return a.mtime > b.mtime;
         }
-        g_status.add_existing_result(f, prompt);
+        return a.path > b.path;
+    });
+    for (const auto & item : files) {
+        std::string prompt = item.is_video ? std::string() : read_png_prompt(item.path);
+        const size_t slash = item.path.find_last_of("/\\");
+        const std::string fname = (slash != std::string::npos) ? item.path.substr(slash + 1) : item.path;
+        if (prompt.empty()) {
+            const std::string txt_file = kOutputs + "/.thumbs/" + fname + ".txt";
+            std::ifstream     prompt_in(txt_file);
+            if (prompt_in.is_open()) {
+                std::getline(prompt_in, prompt);
+            }
+        }
+        const std::string thumb = item.is_video ? video_thumb_for(kOutputs, item.path) : std::string();
+        g_status.add_existing_result(item.path, prompt, thumb, item.is_video);
     }
     std::printf("ps5sd: gallery: scanned %zu existing creation(s)\n", files.size());
 }
@@ -2533,7 +3078,6 @@ int main(int, char **) {
     }
     install_crash_handlers();
     std::printf("ps5sd: version " PS5SD_VERSION ", stable-diffusion.cpp %s (%s)\n", sd_version(), sd_commit());
-    std::set_terminate(on_terminate);
     load_settings();
     load_api_key();
     start_companion_bot();
@@ -2627,22 +3171,7 @@ int main(int, char **) {
         // The model downloader, on its own threads, apart from the server
         // (which is stopped and started again for a model switch): the queue
         // in downloads.json carries on.
-        DownloaderConfig dl;
-        dl.models_dir         = kModels;
-        dl.loras_dir          = kLoras;
-        dl.upscalers_dir      = kUpscalers;
-        dl.presets_dir        = kPresets;
-        dl.queue_file         = std::string(kDir) + "/downloads.json";
-        dl.hf_token_file      = std::string(kDir) + "/hf-token.txt";
-        dl.civitai_token_file = std::string(kDir) + "/civitai-token.txt";
-        // For measuring (env.txt): PS5SD_DL_CONNECTIONS (16), PS5SD_DL_PIECE_MIB (8).
-        if (const char * v = std::getenv("PS5SD_DL_CONNECTIONS"); v != nullptr && std::atoi(v) > 0) {
-            dl.connections = std::atoi(v);
-        }
-        if (const char * v = std::getenv("PS5SD_DL_PIECE_MIB"); v != nullptr && std::atoi(v) > 0) {
-            dl.piece_mib = static_cast<unsigned>(std::atoi(v));
-        }
-        downloader_start(dl);
+        downloader_start(make_downloader_config());
     }
     start_thread(work);
     watch_quit_file();
@@ -2651,117 +3180,210 @@ int main(int, char **) {
     hui::ps5::Pad pad;
     pad.open();
     std::uint32_t prev_buttons = 0;
+    bool          prev_r2_down = false;
+    auto          last_pad_t   = std::chrono::steady_clock::now();
+
+    auto tv_trigger_quick_gen = [&](const std::string & base_prompt) {
+        const auto cur_snap = g_status.snapshot();
+        if (cur_snap.state == AppStatus::State::generating) {
+            pad.rumble(0.2f, 0.08f);
+            return;
+        }
+        const std::string active_mdl = loaded_id();
+        if (active_mdl.empty()) {
+            pad.rumble(0.2f, 0.08f);
+            notify_outcome("PS5SD: load a model in the Web UI before generating");
+            return;
+        }
+        const bool want_vid = is_video_model_id(active_mdl);
+        pad.rumble(0.6f, 0.2f);
+        std::string p = base_prompt;
+        if (p.empty()) {
+            p = "A cinematic masterpiece, highly detailed digital art";
+        }
+        notify_outcome(want_vid ? "PS5SD: starting TV quick video generation" : "PS5SD: starting TV quick image generation");
+        std::thread([p, want_vid]() {
+            try {
+                CompanionParams cp;
+                std::string     active_job;
+                std::string     err;
+                const std::string out_path = companion_generate(p, want_vid, cp, active_job, err);
+                if (out_path.empty() && !err.empty()) {
+                    std::printf("ps5sd: tv quick gen failed: %s\n", err.c_str());
+                }
+            } catch (const std::exception & e) {
+                std::printf("ps5sd: tv quick gen exception: %s\n", e.what());
+            } catch (...) {
+                std::printf("ps5sd: tv quick gen unknown exception\n");
+            }
+        }).detach();
+    };
 
     // The screen and the quit request until the system closes the title: a
     // title may not return from main or exit.
     for (uint64_t n = 0;; ++n) {
         if (ui_ok) {
+            const auto  now_pad = std::chrono::steady_clock::now();
+            const float pad_dt  = std::clamp(std::chrono::duration<float>(now_pad - last_pad_t).count(), 0.001f, 0.1f);
+            last_pad_t          = now_pad;
+
             std::array<hui::PadSample, 16> samples;
             const std::size_t count = pad.read(samples);
             if (count > 0) {
-                const auto & s = samples[count - 1];
-                const std::uint32_t pressed = s.buttons & ~prev_buttons;
-                prev_buttons = s.buttons;
+                std::uint32_t          pressed          = 0;
+                bool                   has_valid_sample = false;
+                hui::PadSample         s                = {};
+                for (std::size_t si = 0; si < count; ++si) {
+                    const auto & smp = samples[si];
+                    if (!smp.connected || (smp.buttons & hui::pad_bits::kIntercepted)) {
+                        prev_buttons = 0;
+                        prev_r2_down = false;
+                        continue;
+                    }
+                    has_valid_sample = true;
+                    s                = smp;
+                    pressed |= (smp.buttons & ~prev_buttons);
+                    prev_buttons = smp.buttons;
+                }
 
-                // Left analog stick to on-screen virtual pointer cursor
-                const float deadzone = 16.0f;
-                const float sx = static_cast<float>(s.left_x) - 128.0f;
-                const float sy = static_cast<float>(s.left_y) - 128.0f;
-                if (std::abs(sx) > deadzone || std::abs(sy) > deadzone) {
-                    view.move_cursor(sx, sy, 1.0f / 60.0f);
-                }
+                if (has_valid_sample) {
+                    const float deadzone   = 18.0f;
+                    const float sx         = static_cast<float>(s.left_x) - 128.0f;
+                    const float sy         = static_cast<float>(s.left_y) - 128.0f;
+                    const bool  stick_move = (sx * sx + sy * sy) > (deadzone * deadzone);
+                    const bool  r2_down    = s.r2 > 180;
+                    const bool  r2_pressed = r2_down && !prev_r2_down;
+                    prev_r2_down           = r2_down;
 
-                if (pressed & hui::pad_bits::kSquare) {
-                    if (view.fullscreen_gallery()) {
-                        view.close_fullscreen();
-                    } else {
-                        view.toggle_fullscreen();
-                    }
-                    pad.rumble(0.4f, 0.12f);
-                }
-                if (pressed & hui::pad_bits::kCircle) {
-                    if (view.fullscreen_gallery()) {
-                        view.close_fullscreen();
-                        pad.rumble(0.3f, 0.1f);
-                    } else {
-                        view.toggle_screensaver();
-                        pad.rumble(0.4f, 0.12f);
-                    }
-                }
-                if (pressed & (hui::pad_bits::kL1 | hui::pad_bits::kLeft)) {
-                    view.cycle_picture(-1);
-                    pad.rumble(0.25f, 0.08f);
-                }
-                if (pressed & (hui::pad_bits::kR1 | hui::pad_bits::kRight)) {
-                    view.cycle_picture(1);
-                    pad.rumble(0.25f, 0.08f);
-                }
-                if (pressed & hui::pad_bits::kCross) {
-                    bool handled = false;
-                    if (view.cursor_active()) {
-                        handled = view.handle_cursor_click();
-                    }
-                    if (!handled) {
-                        const auto cur_snap = g_status.snapshot();
-                        if (cur_snap.state != AppStatus::State::generating) {
-                            pad.rumble(0.6f, 0.2f);
-                            std::string p = view.current_picture_prompt();
-                            if (p.empty()) {
-                                p = "A cinematic masterpiece, highly detailed digital art";
-                            }
-                            std::thread([p]() {
-                                CompanionParams cp;
-                                std::string err;
-                                companion_generate(p, cp, err);
-                            }).detach();
-                        } else {
-                            pad.rumble(0.2f, 0.08f);
+                    const bool any_input = (pressed != 0) || stick_move || s.touch_active || r2_pressed;
+                    if (view.screensaver_active()) {
+                        if (any_input) {
+                            view.wake_screensaver();
+                            pad.rumble(0.15f, 0.05f);
                         }
                     } else {
-                        pad.rumble(0.3f, 0.1f);
-                    }
-                }
-                if (pressed & hui::pad_bits::kTriangle) {
-                    std::string pic_path = view.current_picture_path();
-                    if (!pic_path.empty()) {
-                        pad.rumble(0.5f, 0.15f);
-                        std::string fname = pic_path;
-                        const size_t slash = fname.find_last_of("/\\");
-                        if (slash != std::string::npos) fname = fname.substr(slash + 1);
-                        GalleryLabel cur_label;
-                        std::string err;
-                        g_labels.set(fname, "", { "favorite" }, cur_label, err);
-                        notify_outcome(("PS5SD: marked " + fname + " as favorite").c_str());
+                        if (any_input) {
+                            view.note_input();
+                        }
+                        if (s.touch_active) {
+                            view.set_cursor_pos(static_cast<float>(s.touch_x), static_cast<float>(s.touch_y));
+                        } else if (stick_move) {
+                            view.move_cursor(sx, sy, pad_dt);
+                        }
+
+                        if (pressed & hui::pad_bits::kSquare) {
+                            if (view.fullscreen_gallery()) {
+                                view.close_fullscreen();
+                            } else if (view.has_pictures()) {
+                                view.toggle_fullscreen();
+                            }
+                            pad.rumble(0.4f, 0.12f);
+                        }
+                        if (pressed & hui::pad_bits::kCircle) {
+                            if (view.fullscreen_gallery()) {
+                                view.close_fullscreen();
+                                pad.rumble(0.3f, 0.1f);
+                            } else if (view.has_pictures()) {
+                                view.toggle_screensaver();
+                                pad.rumble(0.4f, 0.12f);
+                            }
+                        }
+                        if (pressed & hui::pad_bits::kOptions) {
+                            view.toggle_log();
+                            pad.rumble(0.2f, 0.06f);
+                        }
+                        if (pressed & (hui::pad_bits::kL1 | hui::pad_bits::kLeft)) {
+                            view.cycle_picture(-1);
+                            pad.rumble(0.25f, 0.08f);
+                        }
+                        if (pressed & (hui::pad_bits::kR1 | hui::pad_bits::kRight)) {
+                            view.cycle_picture(1);
+                            pad.rumble(0.25f, 0.08f);
+                        }
+                        if (pressed & hui::pad_bits::kCross) {
+                            if (view.cursor_active()) {
+                                if (view.handle_cursor_click()) {
+                                    pad.rumble(0.3f, 0.1f);
+                                }
+                            } else if (view.fullscreen_gallery()) {
+                                view.close_fullscreen();
+                                pad.rumble(0.25f, 0.08f);
+                            } else {
+                                tv_trigger_quick_gen(view.current_picture_prompt());
+                            }
+                        }
+                        if (r2_pressed && !(pressed & hui::pad_bits::kCross)) {
+                            tv_trigger_quick_gen(view.current_picture_prompt());
+                        }
+                        if (pressed & hui::pad_bits::kTriangle) {
+                            std::string pic_path = view.current_picture_path();
+                            if (!pic_path.empty()) {
+                                pad.rumble(0.5f, 0.15f);
+                                std::string fname = pic_path;
+                                const size_t slash = fname.find_last_of("/\\");
+                                if (slash != std::string::npos) {
+                                    fname = fname.substr(slash + 1);
+                                }
+                                GalleryLabel             cur_label;
+                                GalleryLabel             existing;
+                                std::string              keep_title;
+                                std::vector<std::string> keep_tags;
+                                if (g_labels.get(fname, existing)) {
+                                    keep_title = existing.title;
+                                    keep_tags  = existing.tags;
+                                }
+                                auto it_fav = std::find(keep_tags.begin(), keep_tags.end(), "favorite");
+                                bool added  = false;
+                                if (it_fav == keep_tags.end()) {
+                                    keep_tags.push_back("favorite");
+                                    added = true;
+                                } else {
+                                    keep_tags.erase(it_fav);
+                                    added = false;
+                                }
+                                std::string err;
+                                g_labels.set(fname, keep_title, keep_tags, cur_label, err);
+                                notify_outcome(
+                                    (added ? "PS5SD: marked " + fname + " as favorite"
+                                           : "PS5SD: removed favorite from " + fname)
+                                        .c_str());
+                            }
+                        }
                     }
                 }
             }
             const auto snap = g_status.snapshot();
-            static AppStatus::State s_prev_state = AppStatus::State::ready;
-            if (snap.state != s_prev_state) {
-                s_prev_state = snap.state;
+            static bool             s_pad_initialized   = false;
+            static AppStatus::State s_prev_state        = AppStatus::State::starting;
+            static bool             s_prev_screensaver  = false;
+            const bool              ss_now              = view.screensaver_active();
+            if (!s_pad_initialized || snap.state != s_prev_state) {
+                s_pad_initialized  = true;
+                s_prev_state       = snap.state;
+                s_prev_screensaver = ss_now;
                 if (snap.state == AppStatus::State::generating) {
                     pad.set_light_bar(255, 140, 0);
-                    // Heavy trigger resistance on both L2 & R2 while generating
+                    // Heavy trigger resistance on both L2 & R2 while generating.
                     pad.set_trigger_effect(3, 1, 1, 8, 8);
                 } else {
-                    if (view.screensaver_active()) {
+                    if (ss_now) {
                         pad.set_light_bar(180, 0, 255);
                     } else {
                         pad.set_light_bar(0, 160, 255);
                     }
-                    // Tactile camera shutter snap on R2 for generation
+                    // Tactile shutter detent on R2, free L2.
                     pad.set_trigger_effect(2, 2, 2, 7, 7);
-                    // Free L2
                     pad.set_trigger_effect(1, 0, 0, 0, 0);
                 }
-            } else if (snap.state != AppStatus::State::generating) {
-                if (view.screensaver_active()) {
+            } else if (snap.state != AppStatus::State::generating && ss_now != s_prev_screensaver) {
+                s_prev_screensaver = ss_now;
+                if (ss_now) {
                     pad.set_light_bar(180, 0, 255);
                 } else {
                     pad.set_light_bar(0, 160, 255);
                 }
             }
-            pad.tick(1.0f / 60.0f);
+            pad.tick(pad_dt);
 
             render();
         }

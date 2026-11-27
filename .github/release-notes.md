@@ -1,85 +1,64 @@
-Machete AI Studio 1.2.4 introduces an interactive on-screen virtual pointer cursor and full-screen cinema gallery on TV, implements DualSense adaptive trigger mechanical resistance, adds one-click Turbo Mode presets with automatic LoRA acceleration (CausVid for Wan 2.1 and Lightning for SDXL), expands the Telegram Companion bot with /turbo mode commands and quick menu toggles, fixes model download errors with comprehensive URL canonicalization, and refines Web Studio header aesthetics.
+Machete AI Studio 1.2.5 is a comprehensive stability and feature-completion release fixing broken backend endpoints, model catalog and preset issues, DualSense hardware triggers and touchpad input, TV dashboard layout and gallery handling, the Telegram Companion Bot, and Web Studio UI interactions.
 
 ## Fixes & Enhancements
 
-- **TV UI Virtual Pointer Cursor & Full-Screen Cinema Gallery**:
-  - Implemented an interactive on-screen virtual cursor controlled with the DualSense Left Analog Stick or Touchpad, providing smooth point-and-click navigation directly on TV without leaving the homebrew application.
-  - Added Full-Screen Cinema Gallery mode (toggled via Square button, canvas click, or thumbnail selection) allowing users to browse their creations full-bleed with L1/R1 navigation, prompt overlays, and favorite toggling.
-  - Implemented initial gallery filesystem scanning on console startup (`scan_initial_gallery`), populating existing creations and videos directly into the TV filmstrip.
-  - Upgraded the TV filmstrip into a dynamic scrolling window that visually highlights active selections and cursor hover targets across all creations.
+- **Model Catalog, Presets & Downloader Reliability**:
+  - Removed unsupported model architectures (`kokoro-82m`, `sana-1.6b`, `sana-0.6b`, `ltx-video-2b`, `sdxl-photomaker`) and cleaned stale presets.
+  - Fixed `sdxl-lightning` size verification and `sd35-medium` CLIP encoder files (`clip_l.safetensors` and `clip_g.safetensors`).
+  - Routed LoRA downloads (`wan21-fast`, `sdxl-lightning`) to the `loras/` directory with proper `# lora:` preset comments instead of nonexistent `--lora-model` flags.
+  - Fixed downloader `fetch_whole()` file corruption on HTTP 200 OK responses and added live downloader path updates (`downloader_update_paths`) when switching storage devices.
+  - Fixed model preset deletion across all detected model search directories.
 
-- **DualSense Adaptive Trigger Resistance & Haptic Feedback**:
-  - Integrated native `scePadSetTriggerEffect` support into the PS5 homebrew pad subsystem.
-  - During AI image and video generation, adaptive triggers engage heavy mechanical feedback resistance on L2 and R2, providing physical tactile confirmation that the GPU is under full rendering load.
-  - When idle, the R2 trigger engages a two-stage tactile snap (weapon mode) mimicking a professional DSLR camera shutter when pulling the trigger to generate.
+- **DualSense Adaptive Triggers, Touchpad Cursor & TV Dashboard**:
+  - Loaded `libScePad.sprx` via `sceKernelLoadStartModule` / `sceKernelDlsym` (bypassing weak stubs) and fixed `ScePadTriggerEffectParam` ABI layout (120 bytes) so L2/R2 adaptive trigger resistance and R2 shutter detent operate properly on console.
+  - Added touchpad cursor support (`touch_active`, `touch_x`, `touch_y` mapped to 1920x1080 coordinates), radial deadzone on left stick, R2 rising-edge trigger generation, Options log toggle, Triangle favorite toggle preserving existing labels/titles, and first-press screensaver wake without firing accidental clicks.
+  - Fixed TV dashboard overlapping elements, enabled video thumbnail rendering (`.thumbs/<name>.jpg`) and PNG `tEXt` prompt extraction, sorted initial gallery scan newest-first by modification time, and removed false Native HDR claims.
 
-- **One-Click Turbo Mode Presets & Accelerator LoRA Bundling**:
-  - Added a dedicated "Turbo Mode" toggle button to the Web Studio Create tab.
-  - For Wan 2.1 Video: sets 4 steps, CFG 1.0, and auto-activates the CausVid LoRA, slashing video render times from ~15 minutes down to ~2 minutes.
-  - For SDXL: sets 8 steps, CFG 1.5, and attaches the SDXL-Lightning LoRA for photorealistic 1024x1024 generations in ~4 seconds.
-  - For SD-Turbo / SDXS: sets 1 step, CFG 1.0 for instant sub-second previews.
-  - Updated the official model catalog to bundle CausVid LoRA with Wan 2.1 and Lightning LoRA with SDXL.
+- **Telegram Companion Bot & Networking**:
+  - Rewrote the Telegram Companion Bot with mutex-protected state, HTML escaping on all dynamic strings, UTF-8 safe caption truncation, case-insensitive command parsing with `@BotName` support, backlog skipping on startup, and `/start` auto-pairing when no chat ID is configured.
+  - Moved generation onto an asynchronous worker thread so `/status` and `/cancel` respond immediately during active jobs.
+  - Fixed `/turbo`, `/last`, `/gallery`, `/models`, `/switch`, `/size`, and proper `sendPhoto` / `sendVideo` / `sendAnimation` / `sendDocument` multipart uploads with explicit error reporting.
+  - Hardened `HttpClient` (`EINTR` retry, duplicate header avoidance, 1xx interim response skipping, non-idempotent POST safety).
 
-- **Telegram Companion Bot Turbo Integration**:
-  - Added `/turbo`, `/fast`, and `/rapido` slash commands to the Telegram Companion bot.
-  - Added a persistent "Modo Rapido (Turbo)" menu button to the Telegram reply keyboard for instant one-tap activation of high-speed parameters.
-
-- **Model Download Reliability & URL Canonicalization**:
-  - Corrected model file URLs in the catalog, including SDXS-512 and Wan 2.2 VAE filenames.
-  - Enhanced `canonicalize_model_url` in the download core to resolve legacy gated or altered URLs.
-  - Updated `downloader_start` to automatically reset failed downloads to queued with cleared errors whenever canonicalized URLs are detected, allowing one-click retry for previously failed queue items.
-
-- **Web Studio Header & Sidebar Polish**:
-  - Styled the active model button into an elevated pill badge, preventing layout collisions.
-  - Hardened folded sidebar CSS (`html.side-mini`) with strict clipping and hidden labels to prevent text overflow over the top header.
-  - Replaced hardcoded dark background gradients in light mode with dynamic theme variables.
+- **Web Studio UI, API Routes & System Stability**:
+  - Exempted `/ps5sd/v1/app/icon` and `/ps5sd/v1/app/icon.png` from auth guards and matched stripped route paths in `sd_app_request` so the app logo displays cleanly.
+  - Fixed `toggleTurboMode()` (`ReferenceError`, model family matching, clean LoRA toggle), auto-selected model `default_lora` entries, synced aspect-ratio buttons across loads/resets, and capped prompt permutations at 16.
+  - Fixed Face Studio reference photo caching (`ref_images` for FLUX/Qwen, `init_image` for SDXL/SD), fixed Canvas Outpaint opaque margins and `window.outpaintCanvas` export, and added alpha preservation in `putBackOne()`.
+  - Fixed double-JSON-stringification when sending gallery images/videos to Telegram, added `#help-fan` docs, masked Telegram token input (`type="password"`), fixed Director Camera natural phrasing, Style/Magic Polish deduplication, mobile Lightbox scoping, Light Mode contrast, and USB storage persistence across console reboots.
 
 ## Install
 
-Install from the homebrew store (Machete AI Studio, PPSA99699), or unpack PPSA99699.zip into /data/homebrew/ on the console and let ShadowMountPlus scan. Requirements: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv on 2121 optional.
+Install from the homebrew store (Machete AI Studio, PPSA99699), or unpack `PPSA99699.zip` into `/data/homebrew/` on the console and let ShadowMountPlus scan. Requirements: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv on 2121 optional.
 
 Credits: PS5SD by Darkatek7 (Heel Tobias), stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), Machete Studio additions by VenezuelanBiggie24.
 
 ----
 
-Machete AI Studio 1.2.4 presenta un cursor de puntero virtual en pantalla y galeria de cine a pantalla completa en TV, implementa resistencia mecanica en los gatillos adaptativos del DualSense, anade preajustes de Modo Rapido (Turbo) con un solo clic con aceleracion LoRA automatica (CausVid para Wan 2.1 y Lightning para SDXL), expande el bot complementario de Telegram con comandos /turbo y botones de menu rapido, soluciona errores de descarga de modelos mediante canonicalizacion integral de URLs y perfecciona la estetica de la cabecera en el Web Studio.
+Machete AI Studio 1.2.5 es una actualizacion integral de estabilidad y correccion que repara rutas de backend, el catalogo y preajustes de modelos, los gatillos adaptativos y panel tactil del DualSense, la interfaz en TV y galeria, el bot complementario de Telegram y la interfaz web.
 
 ## Correcciones y Mejoras
 
-- **Cursor Virtual en Pantalla y Galeria de Cine a Pantalla Completa en TV**:
-  - Implementacion de un cursor interactivo en pantalla controlado con el stick analogico izquierdo o el panel tactil del DualSense, permitiendo navegacion completa sin salir de la aplicacion ni requerir navegadores externos.
-  - Modo de Galeria a Pantalla Completa (activable con el boton Cuadrado, haciendo clic en el lienzo o seleccionando miniaturas), permitiendo recorrer todas las creaciones a pantalla completa con L1/R1, indicaciones en pantalla y marcado de favoritos.
-  - Escaneo automatico del sistema de archivos al iniciar la consola (`scan_initial_gallery`), cargando todas las imagenes y videos previos en la tira de miniaturas de la TV.
-  - Tira de miniaturas mejorada con ventana desplazable que resalta la seleccion activa y el objetivo sobrevolado por el cursor.
+- **Catalogo de Modelos, Preajustes y Descargas**:
+  - Se eliminaron arquitecturas de modelos no soportadas (`kokoro-82m`, `sana-1.6b`, `sana-0.6b`, `ltx-video-2b`, `sdxl-photomaker`) y sus preajustes obsoletos.
+  - Se corrigio el tamano de `sdxl-lightning` y los archivos CLIP de `sd35-medium` (`clip_l.safetensors` y `clip_g.safetensors`).
+  - Se enrutaron los LoRAs (`wan21-fast`, `sdxl-lightning`) hacia la carpeta `loras/` usando `# lora:` en lugar de parametros `--lora-model` inexistentes.
+  - Se corrigio la corrupcion de archivos en `fetch_whole()` al recibir HTTP 200 OK y se anadio actualizacion dinamica de rutas del gestor de descargas al cambiar de almacenamiento.
 
-- **Resistencia en Gatillos Adaptativos del DualSense y Respuesta Haptica**:
-  - Integracion nativa de `scePadSetTriggerEffect` en el subsistema de mando para homebrew de PS5.
-  - Durante la generacion de imagen o video, los gatillos adaptativos L2 y R2 activan una resistencia mecanica firme, confirmando fisicamente que la GPU esta en pleno proceso de renderizado.
-  - En reposo, el gatillo R2 activa una respuesta de dos etapas con tope mecanico (modo weapon) que imita el obturador de una camara profesional al disparar para generar.
+- **Gatillos Adaptativos DualSense, Puntero Tactil y Panel de TV**:
+  - Carga nativa de `libScePad.sprx` con `sceKernelLoadStartModule` y `sceKernelDlsym` junto con la estructura exacta de 120 bytes de `ScePadTriggerEffectParam`, haciendo funcional la resistencia mecanica en L2/R2 y el efecto obturador en R2.
+  - Soporte completo para cursor en el touchpad (coordenadas 1920x1080), zona muerta radial del stick izquierdo, disparo con R2, boton Options para alternar el registro en pantalla, Triangulo para marcar favoritos conservando titulo y etiquetas existentes, y despertar del protector de pantalla sin disparos accidentales.
+  - Se corrigieron elementos superpuestos en la TV, se mostraron miniaturas de video (`.thumbs/<nombre>.jpg`), se leyeron prompts embebidos en PNG (`tEXt`) y se ordeno el escaneo inicial de la galeria del mas reciente al mas antiguo.
 
-- **Preajustes de Modo Rapido (Turbo) con LoRA Acelerador**:
-  - Boton dedicado "Modo Rapido (Turbo)" en la pestana Crear de la interfaz web.
-  - Para Wan 2.1 Video: configura 4 pasos, CFG 1.0 y vincula automaticamente el LoRA CausVid, reduciendo el tiempo de renderizado de ~15 minutos a ~2 minutos.
-  - Para SDXL: configura 8 pasos, CFG 1.5 y adjunta el LoRA SDXL-Lightning para imagenes fotorrealistas de 1024x1024 en ~4 segundos.
-  - Para SD-Turbo / SDXS: configura 1 paso y CFG 1.0 para resultados instantaneos.
-  - Actualizacion del catalogo oficial para incluir los LoRAs CausVid y Lightning en las descargas correspondientes.
+- **Bot Complementario de Telegram y Red**:
+  - Reescritura segura con hilos, escape HTML en todos los textos dinamicos, truncado UTF-8 seguro, analisis de comandos insensible a mayusculas y con soporte `@BotName`, salto de mensajes antiguos al iniciar y emparejamiento automatico con `/start`.
+  - Generacion asincrona en segundo plano para que `/status` y `/cancel` respondan al instante durante un trabajo activo.
+  - Correccion de `/turbo`, `/last`, `/gallery`, `/models`, `/switch`, `/size` y subida multipart mediante `sendPhoto` / `sendVideo` / `sendAnimation` / `sendDocument`.
 
-- **Integracion de Modo Turbo en el Bot de Telegram**:
-  - Comandos `/turbo`, `/fast` y `/rapido` anadidos al bot de Telegram.
-  - Boton persistente "Modo Rapido (Turbo)" en el teclado interactivo de Telegram para activar ajustes veloces con un solo toque.
-
-- **Fiabilidad en Descargas de Modelos y Canonicalizacion de URLs**:
-  - Correccion de URLs de modelos en el catalogo, incluyendo nombres de archivo de SDXS-512 y Wan 2.2 VAE.
-  - Mejora de `canonicalize_model_url` para resolver URLs antiguas con restricciones.
-  - Actualizacion en `downloader_start` para reiniciar descargas fallidas al estado en cola y limpiar errores cuando se detecten URLs canonicalizadas.
-
-- **Perfeccionamiento Visual en Web Studio**:
-  - Transformacion del selector de modelo activo en una capsula destacada para evitar colisiones visuales.
-  - Refuerzo del CSS de la barra lateral plegada (`html.side-mini`) con recorte estricto para evitar superposicion de textos en la cabecera.
-  - Eliminacion de manchas oscuras en tema claro sustituyendo gradientes fijos por variables de tema.
+- **Interfaz Web Studio, Rutas API y Sistema**:
+  - Correccion del logo (`/ps5sd/v1/app/icon`), error en `toggleTurboMode()`, seleccion automatica de LoRA por defecto, inyeccion de Face Studio (`ref_images` / `init_image`), Outpainting opaco y exportado, envio a Telegram desde galeria sin doble serializacion JSON, modo claro con alto contraste, persistencia de almacenamiento USB tras reiniciar la consola y correcciones de CSS en moviles.
 
 ## Instalacion
 
-Instala desde la tienda homebrew (Machete AI Studio, PPSA99699) o descomprime PPSA99699.zip en /data/homebrew/ en la consola y permite que ShadowMountPlus escanee. Requisitos: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv en 2121 opcional.
+Instala desde la tienda homebrew (Machete AI Studio, PPSA99699), o descomprime `PPSA99699.zip` en `/data/homebrew/` en la consola y deja que ShadowMountPlus escanee. Requisitos: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv en puerto 2121 opcional.
 
-Creditos: PS5SD por Darkatek7 (Heel Tobias), stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), adiciones de Machete Studio por VenezuelanBiggie24.
+Creditos: PS5SD por Darkatek7 (Heel Tobias), stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), mejoras de Machete Studio por VenezuelanBiggie24.

@@ -103,6 +103,27 @@ std::string GalleryLabels::all_json() const {
                                                                                  nlohmann::json::error_handler_t::replace);
 }
 
+bool GalleryLabels::get(const std::string & file, GalleryLabel & out) const {
+    out = GalleryLabel{};
+    std::lock_guard<std::mutex> lock(mutex_);
+    const nlohmann::json all = read_labels(fs::u8path(path()));
+    if (!all.contains(file) || !all[file].is_object()) {
+        return false;
+    }
+    const auto & entry = all[file];
+    if (entry.contains("title") && entry["title"].is_string()) {
+        out.title = entry["title"].get<std::string>();
+    }
+    if (entry.contains("tags") && entry["tags"].is_array()) {
+        for (const auto & t : entry["tags"]) {
+            if (t.is_string()) {
+                out.tags.push_back(t.get<std::string>());
+            }
+        }
+    }
+    return true;
+}
+
 bool GalleryLabels::set(const std::string & file, const std::string & title_in, const std::vector<std::string> & tags_in,
                         GalleryLabel & out, std::string & error) {
     std::error_code ec;

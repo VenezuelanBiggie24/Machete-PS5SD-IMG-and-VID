@@ -136,13 +136,20 @@ Item * find_item_locked(const std::string & id) {
 // A catalog entry whose files are all there gets its preset (through a .tmp
 // and a rename). Returns false when it could not be written.
 bool write_preset_if_complete(const std::string & catalog_id) {
+    std::string models_dir, loras_dir, presets_dir;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        models_dir  = g_cfg.models_dir;
+        loras_dir   = g_cfg.loras_dir;
+        presets_dir = g_cfg.presets_dir;
+    }
     const CatalogEntry * e = find_catalog(catalog_id);
-    if (e == nullptr || !catalog_files_present(*e, g_cfg.models_dir)) {
+    if (e == nullptr || !catalog_files_present(*e, models_dir, loras_dir)) {
         return true;
     }
     std::error_code ec;
-    fs::create_directories(fs::u8path(g_cfg.presets_dir), ec);
-    const std::string path = g_cfg.presets_dir + "/" + e->id + ".txt";
+    fs::create_directories(fs::u8path(presets_dir), ec);
+    const std::string path = presets_dir + "/" + e->id + ".txt";
     const std::string tmp  = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -233,18 +240,15 @@ bool ftp_disk_full(const std::string & error) {
            error.find("No space") != std::string::npos;
 }
 
-// The file in one stream from its start (or resuming from disk if supported). With
+// The file in one stream from its start (for servers without Range support). With
 // ftp, through one long transfer to part; otherwise pwrite to fd.
 void fetch_whole(Item & item, const Probe & p, int fd, FtpWriter * ftp, const std::string & part) {
     HttpClient   client;
     HttpResponse r;
     std::string  error, final_url;
-    const uint64_t existing_bytes = file_size_of(part);
-    const bool can_resume = (existing_bytes > 0 && p.total > 0 && existing_bytes < p.total);
-    const uint64_t resume_offset = can_resume ? existing_bytes : 0;
-    std::atomic<uint64_t> got{ resume_offset };
+    std::atomic<uint64_t> got{ 0 };
     bool         disk_full = false;
-    if (ftp != nullptr && !ftp->begin(part, resume_offset, error)) {
+    if (ftp != nullptr && !ftp->begin(part, 0, error)) {
         set_failed(item, error);
         return;
     }
@@ -258,19 +262,14 @@ void fetch_whole(Item & item, const Probe & p, int fd, FtpWriter * ftp, const st
                 const double s = std::chrono::duration<double>(clock_type::now() - t0).count();
                 std::lock_guard<std::mutex> lock(g_mutex);
                 item.rec.bytes            = got;
-                item.rec.bytes_per_second = s > 0 && got >= resume_offset ? (got - resume_offset) / s : 0;
+                item.rec.bytes_per_second = s > 0 ? got / s : 0;
             }
         });
     });
     const bool ok = http_get_following(
         client, p.final_url,
-        [resume_offset](const Url & u) {
-            return resume_offset > 0 ? headers_for(u, "bytes=" + std::to_string(resume_offset) + "-")
-                                     : headers_for(u);
-        },
-        [resume_offset](const HttpResponse & res) {
-            return (resume_offset > 0 && res.status == 206) || res.status == 200;
-        },
+        [](const Url & u) { return headers_for(u); },
+        [](const HttpResponse & res) { return res.status == 200; },
         [&](const char * data, size_t n) {
             if (ftp != nullptr) {
                 if (!ftp->send(data, n, error)) {
@@ -298,8 +297,7 @@ void fetch_whole(Item & item, const Probe & p, int fd, FtpWriter * ftp, const st
     if (stopping(item)) {
         return;
     }
-    const bool expected_status = (resume_offset > 0 && r.status == 206) || r.status == 200;
-    if (!ok || !expected_status || (p.total > 0 && got != p.total)) {
+    if (!ok || r.status != 200 || (p.total > 0 && got != p.total)) {
         set_failed(item, disk_full ? "the console's storage is full"
                          : !ok     ? error
                                    : "the transfer ended early (" + std::to_string(got.load()) + " bytes)");
@@ -850,19 +848,21 @@ int post_catalog(const CatalogEntry & e, std::string & out) {
         std::lock_guard<std::mutex> lock(g_mutex);
         // Every file first, so nothing is queued when one of them is in the way.
         for (const CatalogFile & f : e.files) {
-            const std::string path = models_path(f.dest);
-            if (file_exists(path) && !catalog_file_present(f, g_cfg.models_dir)) {
+            const std::string kind = (f.kind && f.kind[0]) ? f.kind : "models";
+            const std::string path = target_path(kind, f.dest);
+            if (file_exists(path) && !catalog_file_present(f, g_cfg.models_dir, g_cfg.loras_dir)) {
                 return answer(out, 409, error_json("a different file is at " + std::string(f.dest) + " (" +
                                                    std::to_string(file_size_of(path)) + " bytes, the catalog's has " +
                                                    std::to_string(f.bytes) + "); move it away first"));
             }
         }
         for (const CatalogFile & f : e.files) {
-            const std::string path = models_path(f.dest);
+            const std::string kind = (f.kind && f.kind[0]) ? f.kind : "models";
+            const std::string path = target_path(kind, f.dest);
             if (file_exists(path)) {
                 continue;  // there at its size (checked above); shared files (a VAE) are fetched once
             }
-            Item * item = find_item_locked(download_id(f.dest));
+            Item * item = find_item_locked(download_id(download_key(kind, f.dest)));
             if (item != nullptr && (item->active || item->rec.state == "queued")) {
                 if (item->rec.state == "cancelled") {
                     return answer(out, 409, error_json(std::string(f.dest) + " is still stopping; try again in a moment"));
@@ -871,7 +871,7 @@ int post_catalog(const CatalogEntry & e, std::string & out) {
                 continue;
             }
             std::string err;
-            const int   status = enqueue_locked(f.url, "models", f.dest, e.id, added, err);
+            const int   status = enqueue_locked(f.url, kind, f.dest, e.id, added, err);
             if (status != 202) {
                 return answer(out, status, err);
             }
@@ -1292,6 +1292,21 @@ void downloader_start(const DownloaderConfig & config) {
     std::thread([] { run_guarded("download manager", manager); }).detach();
 }
 
+void downloader_update_paths(const DownloaderConfig & config) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cfg.models_dir         = config.models_dir;
+    g_cfg.loras_dir          = config.loras_dir;
+    g_cfg.upscalers_dir      = config.upscalers_dir;
+    g_cfg.presets_dir        = config.presets_dir;
+    g_cfg.queue_file         = config.queue_file;
+    g_cfg.hf_token_file      = config.hf_token_file;
+    g_cfg.civitai_token_file = config.civitai_token_file;
+    std::error_code ec;
+    fs::create_directories(fs::u8path(g_cfg.models_dir), ec);
+    fs::create_directories(fs::u8path(g_cfg.loras_dir), ec);
+    fs::create_directories(fs::u8path(g_cfg.presets_dir), ec);
+}
+
 void downloader_stop() {
     g_stop = true;
     g_cv.notify_all();
@@ -1305,7 +1320,14 @@ int downloader_route(const std::string & method, const std::string & path, const
                      std::string & out) {
     try {
         if (method == "GET" && path == "catalog") {
-            return answer(out, 200, catalog_json(g_cfg.models_dir, g_cfg.presets_dir));
+            std::string models_dir, presets_dir, loras_dir;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                models_dir  = g_cfg.models_dir;
+                presets_dir = g_cfg.presets_dir;
+                loras_dir   = g_cfg.loras_dir;
+            }
+            return answer(out, 200, catalog_json(models_dir, presets_dir, loras_dir));
         }
         if (method == "GET" && path == "downloads") {
             std::lock_guard<std::mutex> lock(g_mutex);

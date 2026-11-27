@@ -72,6 +72,7 @@
       if (ls[i] && typeof ls[i].path === 'string') loraSel.push({ path: ls[i].path, m: Number(ls[i].m) || 0 });
     }
     drawLoraPicker();
+    if (typeof syncAspectGrid === 'function') syncAspectGrid();
     setHires(o.hr);
     markPreset();
     summary();
@@ -178,6 +179,18 @@
     if (st.announce) saved = null;
     var form = saved || st.preset;
     setForm(form);
+    if (!saved && entry && entry.default_lora && (!form || !form.loras || !form.loras.length) &&
+        typeof loraList !== 'undefined' && loraList && loraList.length) {
+      var wantName = entry.default_lora.split('/').pop();
+      for (var li = 0; li < loraList.length; li++) {
+        var curPath = loraList[li].path || '';
+        if (curPath === entry.default_lora || curPath.split('/').pop() === wantName) {
+          loraSel = [{ path: curPath, m: 1.0, off: false }];
+          drawLoraPicker();
+          break;
+        }
+      }
+    }
     if (!saved && !isNaN(keep)) $('seed').value = keep;
     summary();
     if (st.announce) {
@@ -192,36 +205,84 @@
     var btn = $('btn-turbo');
     if (!btn) return;
     var active = btn.classList.contains('active');
-    var isVideo = (current && current.kind === 'video') || /wan|video/i.test($('cm-name').textContent || '');
+    var isVideo = !!st.video || /wan|video|ltx/i.test($('cm-name').textContent || '');
+    var fam = typeof loadedFamily === 'function' ? loadedFamily() : '';
     if (active) {
       btn.classList.remove('active');
-      $('steps').value = isVideo ? 20 : 25;
-      $('cfg').value = isVideo ? 6.0 : 7.0;
+      if (btn._turboWas) {
+        $('steps').value = btn._turboWas.steps;
+        $('cfg').value = btn._turboWas.cfg;
+        if (btn._turboWas.sampler) setSelect('sampler', btn._turboWas.sampler);
+        if (btn._turboWas.scheduler) setSelect('scheduler', btn._turboWas.scheduler);
+      } else {
+        $('steps').value = isVideo ? 20 : 25;
+        $('cfg').value = isVideo ? 6.0 : 7.0;
+      }
+      if (btn._turboLoraPath) {
+        for (var r = loraSel.length - 1; r >= 0; r--) {
+          if (loraSel[r].path === btn._turboLoraPath) {
+            loraSel.splice(r, 1);
+          }
+        }
+        btn._turboLoraPath = '';
+        if (typeof drawLoraPicker === 'function') drawLoraPicker();
+      }
+      btn._turboWas = null;
       persist();
-      if (typeof toast === 'function') toast('Modo Turbo desactivado (ajustes normales restaurados)');
+      if (typeof toast === 'function') toast('Turbo mode disabled (previous settings restored).');
     } else {
-      btn.classList.add('active');
-      $('steps').value = isVideo ? 4 : 8;
-      $('cfg').value = 1.0;
+      btn._turboWas = {
+        steps: $('steps').value,
+        cfg: $('cfg').value,
+        sampler: $('sampler').value,
+        scheduler: $('scheduler').value
+      };
+      btn._turboLoraPath = '';
+      var matchedLora = '';
       if (typeof loraList !== 'undefined' && loraList && loraList.length) {
         for (var i = 0; i < loraList.length; i++) {
-          var lp = (loraList[i].path || '').toLowerCase();
-          if (lp.indexOf('causvid') !== -1 || lp.indexOf('lightning') !== -1 || lp.indexOf('turbo') !== -1) {
+          var lItem = loraList[i];
+          var lp = (lItem.path || '').toLowerCase();
+          var isFast = lp.indexOf('causvid') !== -1 || lp.indexOf('lightning') !== -1 ||
+            lp.indexOf('turbo') !== -1 || lp.indexOf('dmd2') !== -1 || lp.indexOf('lcm') !== -1;
+          var wrongFam = typeof otherFamily === 'function' && otherFamily(lItem.path, lItem.name || '', fam);
+          if (isFast && !wrongFam) {
             var already = false;
             for (var j = 0; j < loraSel.length; j++) {
-              if (loraSel[j].path === loraList[i].path) { already = true; loraSel[j].off = false; break; }
+              if (loraSel[j].path === lItem.path) { already = true; loraSel[j].off = false; break; }
             }
             if (!already) {
-              loraSel.push({ path: loraList[i].path, m: 1.0, off: false });
+              loraSel.push({ path: lItem.path, m: 1.0, off: false });
+              btn._turboLoraPath = lItem.path;
+            }
+            matchedLora = lItem.name || lItem.path;
+            if (typeof fastLoraSettings === 'function' && fastLoraSettings(lItem.path)) {
+              var fs = fastLoraSettings(lItem.path);
+              $('steps').value = fs.steps;
+              $('cfg').value = fs.cfg;
+              if (fs.sampler) setSelect('sampler', fs.sampler);
+              if (fs.scheduler) setSelect('scheduler', fs.scheduler);
+            } else {
+              $('steps').value = isVideo ? 4 : 8;
+              $('cfg').value = 1.0;
             }
             if (typeof drawLoraPicker === 'function') drawLoraPicker();
             break;
           }
         }
       }
+      if (!matchedLora) {
+        $('steps').value = isVideo ? 4 : 8;
+        $('cfg').value = 1.0;
+      }
+      btn.classList.add('active');
       persist();
       if (typeof toast === 'function') {
-        toast('Modo Turbo activado: ' + (isVideo ? '4 pasos, CFG 1.0 (Aceleracion CausVid)' : '8 pasos, CFG 1.0 (Aceleracion Lightning)'));
+        if (matchedLora) {
+          toast('Turbo mode enabled with LoRA ' + matchedLora + ': ' + $('steps').value + ' steps, CFG ' + $('cfg').value + '.');
+        } else {
+          toast('Turbo step settings applied (' + $('steps').value + ' steps, CFG ' + $('cfg').value + '; no fast LoRA installed for ' + (fam || 'this model') + ').', 5000);
+        }
       }
     }
   }

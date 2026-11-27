@@ -50,7 +50,6 @@ constexpr Rect kActivity{ 96, 400, 640, 336 };
 constexpr Rect kMemory{ 96, 756, 640, 236 };
 constexpr Rect kImage{ 760, 148, 1064, 600 };
 constexpr Rect kRecent{ 760, 768, 1064, 224 };
-constexpr Rect kLogTile{ 0, 0, 0, 0 };
 constexpr float kRadius = 24.0f;
 constexpr float kPad    = 28.0f;
 constexpr int   kThumbs = 6;
@@ -313,6 +312,7 @@ void Dashboard::sync_preview(const AppStatus::Snapshot & s) {
 // decoded one per frame (a 1024 px PNG takes a few tens of milliseconds on
 // the console; one a frame keeps a burst of results from stalling it).
 void Dashboard::sync_pictures(const AppStatus::Snapshot & s) {
+    const std::string prev_head = pictures_.empty() ? std::string() : pictures_[0].path;
     const std::size_t keep = std::min<std::size_t>(s.recent.size(), 64);
     std::vector<Picture> next;
     for (std::size_t i = 0; i < keep; i++) {
@@ -326,7 +326,12 @@ void Dashboard::sync_pictures(const AppStatus::Snapshot & s) {
             p.path = wanted.path;
             next.push_back(std::move(p));
         }
-        next.back().prompt = wanted.prompt;
+        next.back().prompt     = wanted.prompt;
+        if (next.back().thumb_path != wanted.thumb_path) {
+            next.back().thumb_path = wanted.thumb_path;
+            next.back().failed     = false;
+        }
+        next.back().is_video = wanted.is_video;
     }
     for (Picture & gone : pictures_) {  // what fell out of the list
         release(gone.thumb);
@@ -334,9 +339,18 @@ void Dashboard::sync_pictures(const AppStatus::Snapshot & s) {
     }
     pictures_ = std::move(next);
 
-    const int target_idx = (!pictures_.empty())
-                               ? std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1)
-                               : -1;
+    if (pictures_.empty()) {
+        selected_picture_index_ = 0;
+        fullscreen_gallery_     = false;
+        screensaver_active_     = false;
+    } else {
+        if (!prev_head.empty() && pictures_[0].path != prev_head) {
+            selected_picture_index_ = 0;  // new creation arrived at the front
+        }
+        selected_picture_index_ = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
+    }
+
+    const int target_idx = pictures_.empty() ? -1 : selected_picture_index_;
 
     for (std::size_t i = 0; i < pictures_.size(); i++) {
         if (static_cast<int>(i) != target_idx) {
@@ -344,12 +358,13 @@ void Dashboard::sync_pictures(const AppStatus::Snapshot & s) {
         }
     }
 
-    // 1. Decode active selection's large texture if missing
+    // 1. Decode active selection's large texture if missing (using thumbnail image for videos)
     if (target_idx >= 0 && target_idx < static_cast<int>(pictures_.size())) {
         Picture & p = pictures_[target_idx];
-        if (p.large.id == 0 && !p.failed) {
+        const std::string & img_src = p.thumb_path.empty() ? p.path : p.thumb_path;
+        if (p.large.id == 0 && !p.failed && !img_src.empty()) {
             Rgba image;
-            if (load_image_rgba(p.path, 1024, image)) {
+            if (load_image_rgba(img_src, 1024, image)) {
                 upload(p.large, image.width, image.height, image.pixels.data());
                 if (p.thumb.id == 0) {
                     const Rgba small = shrink_to(image, 256);
@@ -368,8 +383,9 @@ void Dashboard::sync_pictures(const AppStatus::Snapshot & s) {
         if (p.failed || p.thumb.id != 0) {
             continue;
         }
+        const std::string & img_src = p.thumb_path.empty() ? p.path : p.thumb_path;
         Rgba image;
-        if (load_image_rgba(p.path, 256, image)) {
+        if (!img_src.empty() && load_image_rgba(img_src, 256, image)) {
             upload(p.thumb, image.width, image.height, image.pixels.data());
         } else {
             p.failed = true;
@@ -398,16 +414,22 @@ void Dashboard::update(const AppStatus::Snapshot & s, float dt) {
     age_ += dt;
     if (cursor_timer_ > 0.0f) {
         cursor_timer_ -= dt;
+        if (cursor_timer_ <= 0.0f) {
+            cursor_active_ = false;
+        }
     }
 
-    if (s.state == State::generating) {
+    if (s.state == State::generating || !s.screensaver_enabled) {
         idle_time_ = 0.0f;
         screensaver_active_ = false;
     } else if (s.tv_images && !pictures_.empty()) {
         idle_time_ += dt;
-        if (idle_time_ >= 60.0f) {
+        const float timeout = static_cast<float>(std::max(10, s.screensaver_timeout_s));
+        if (idle_time_ >= timeout) {
             screensaver_active_ = true;
         }
+    } else {
+        screensaver_active_ = false;
     }
 
     accent_.target(state_color(s.state));
@@ -419,8 +441,11 @@ void Dashboard::update(const AppStatus::Snapshot & s, float dt) {
     std::string key = "none";
     if (s.state == State::generating && preview_.id != 0) {
         key = "preview";
-    } else if (!pictures_.empty() && pictures_[0].large.id != 0) {
-        key = "pic:" + pictures_[0].path;
+    } else if (!pictures_.empty()) {
+        const int idx = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
+        if (pictures_[idx].large.id != 0 || pictures_[idx].thumb.id != 0) {
+            key = "pic:" + pictures_[idx].path;
+        }
     }
     if (key != shown_key_) {
         shown_key_ = key;
@@ -456,8 +481,7 @@ void Dashboard::sync_components(float dt) {
 
     // The bar: loading counts tensors, sampling counts steps.
     const bool sampling = s.state == State::generating;
-    const bool loading  = s.state == State::loading || s.state == State::starting;
-    const bool show     = sampling || (loading && s.state == State::loading);
+    const bool show     = sampling || s.state == State::loading;
     progress_.style.color = with_a(accent, 1.0f);
     if (show) {
         const Rect tile = kActivity;
@@ -578,19 +602,25 @@ void Dashboard::draw(DrawList & list, const char * version, const char * build) 
         return;
     }
 
-    if (screensaver_active_ && !pictures_.empty() && pictures_[0].large.id != 0) {
-        const Texture & t = pictures_[0].large;
-        const Rect full{ 0, 0, 1920, 1080 };
-        list.image(t.id, contain(full, t.width, t.height), hui::gfx::kFullUv, Color{ 1, 1, 1, 1 }, 0);
+    if (screensaver_active_ && !pictures_.empty()) {
+        const int idx = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
+        const Picture & p = pictures_[idx];
+        const Texture * tex = (p.large.id != 0) ? &p.large : ((p.thumb.id != 0) ? &p.thumb : nullptr);
+        if (tex != nullptr) {
+            const Rect full{ 0, 0, 1920, 1080 };
+            list.image(tex->id, contain(full, tex->width, tex->height), hui::gfx::kFullUv, Color{ 1, 1, 1, 1 }, 0);
 
-        const Rect caption{ 120, 930, 1680, 96 };
-        list.rounded_rect(caption, 24, Color::rgb(0x0e1424, 0.88f));
-        list.bordered_rect(caption, 24, kClear, 1.5f, with_a(kAmber, 0.5f));
-        caps(list, "MACHETE AMBIENT GALLERY", caption.x + 32, caption.y + 36, 15, kAmber);
-        const std::string pr = pictures_[0].prompt.empty() ? "Machete Studio Creation" : pictures_[0].prompt;
-        hui::ui::text(list, fonts_.regular, fonts_.regular.font->fit(pr, 20, 1200), caption.x + 32, caption.y + 68, 20, with_a(kInk, 0.9f));
-        draw_qr(list, caption.x + caption.w - 16, caption.cy());
-        return;
+            const Rect caption{ 120, 930, 1680, 96 };
+            list.rounded_rect(caption, 24, Color::rgb(0x0e1424, 0.88f));
+            list.bordered_rect(caption, 24, kClear, 1.5f, with_a(kAmber, 0.5f));
+            const float qr_w = draw_qr(list, caption.x + caption.w - 16, caption.cy(), 76.0f);
+            const float text_room = caption.w - 64 - (qr_w > 0 ? qr_w + 24 : 0);
+            caps(list, "MACHETE AMBIENT GALLERY", caption.x + 32, caption.y + 36, 15, kAmber);
+            const std::string pr = p.prompt.empty() ? "Machete Studio Creation" : p.prompt;
+            hui::ui::text(list, fonts_.regular, fonts_.regular.font->fit(pr, 20, text_room), caption.x + 32, caption.y + 68, 20, with_a(kInk, 0.9f));
+            draw_cursor(list);
+            return;
+        }
     }
 
     // The parts arrive one after the other, each rising a little.
@@ -632,13 +662,14 @@ void Dashboard::draw_header(DrawList & list, const char * version, const char * 
     const float w = hui::ui::text(list, fonts_.display, "MACHETE AI STUDIO PRO", 96, 112, 54, kInk);
     char sub[256];
     if (build != nullptr && build[0] != '\0') {
-        std::snprintf(sub, sizeof(sub), "v%s (%s)  %s  GPU DIRECT ACCELERATION  %s  NEXT-GEN LOCAL INFERENCE",
-                      version, build, kDot, kDot);
+        std::snprintf(sub, sizeof(sub), "v%s (%s)  %s  LOCAL GPU INFERENCE", version, build, kDot);
     } else {
-        std::snprintf(sub, sizeof(sub), "v%s  %s  GPU DIRECT ACCELERATION  %s  NEXT-GEN LOCAL INFERENCE",
-                      version, kDot, kDot);
+        std::snprintf(sub, sizeof(sub), "v%s  %s  LOCAL GPU INFERENCE", version, kDot);
     }
-    hui::ui::text(list, fonts_.semibold, sub, 96 + w + 28, 112, 20, with_a(kCyan, 0.75f));
+    const float sub_x   = 96.0f + w + 24.0f;
+    const float sub_max = std::max(80.0f, (1824.0f - 260.0f) - sub_x);
+    hui::ui::text(list, fonts_.semibold, fonts_.semibold.font->fit(sub, 19, sub_max), sub_x, 112, 19,
+                  with_a(kCyan, 0.75f));
     hui::ui::Canvas c = canvas(list);
     state_chip_.draw(c);
 }
@@ -648,19 +679,31 @@ void Dashboard::draw_server(DrawList & list, const Rect & r) const {
     caps(list, "Studio Wireless Connect", r.x + kPad, r.y + 36, 15, kCyan);
 
     // The QR code on the right: a phone's camera opens the web UI from it.
-    const float qr   = draw_qr(list, r.x + r.w - 18, r.y + r.h * 0.5f);
+    const float qr   = draw_qr(list, r.x + r.w - 18, r.y + r.h * 0.5f, 132.0f);
     const float room = r.w - 2 * kPad - (qr > 0 ? qr + 24 : 0);
 
-    // http://<address>:<port>
-    float x = r.x + kPad;
-    x += hui::ui::text(list, fonts_.semibold, "http://", x, r.y + 92, 36, with_a(kInk, 0.5f));
-    if (snap_.address.empty()) {
-        x += hui::ui::text(list, fonts_.semibold, "console-ip", x, r.y + 92, 36, with_a(kInk, 0.8f));
-    } else {
-        x += hui::ui::text(list, fonts_.semibold, snap_.address, x, r.y + 92, 36, kInk);
+    // http://<address>:<port> scaled dynamically so long IPs never touch the QR code
+    const std::string addr     = snap_.address.empty() ? std::string("console-ip") : snap_.address;
+    const std::string port_str = std::to_string(snap_.port);
+    const std::string full_url = "http://" + addr + ":" + port_str;
+    float url_size = 20.0f;
+    for (float sz : { 34.0f, 30.0f, 26.0f, 22.0f, 20.0f }) {
+        if (fonts_.semibold.font->measure(full_url, sz) <= room) {
+            url_size = sz;
+            break;
+        }
     }
-    x += hui::ui::text(list, fonts_.semibold, ":", x, r.y + 92, 36, with_a(kInk, 0.5f));
-    hui::ui::text(list, fonts_.semibold, std::to_string(snap_.port), x, r.y + 92, 36, kCyan);
+    const std::string fitted_url = fonts_.semibold.font->fit(full_url, url_size, room);
+    if (fitted_url == full_url) {
+        float x = r.x + kPad;
+        x += hui::ui::text(list, fonts_.semibold, "http://", x, r.y + 92, url_size, with_a(kInk, 0.5f));
+        x += hui::ui::text(list, fonts_.semibold, addr, x, r.y + 92, url_size,
+                           snap_.address.empty() ? with_a(kInk, 0.8f) : kInk);
+        x += hui::ui::text(list, fonts_.semibold, ":", x, r.y + 92, url_size, with_a(kInk, 0.5f));
+        hui::ui::text(list, fonts_.semibold, port_str, x, r.y + 92, url_size, kCyan);
+    } else {
+        hui::ui::text(list, fonts_.semibold, fitted_url, r.x + kPad, r.y + 92, url_size, kInk);
+    }
 
     if (!snap_.api_key.empty()) {
         const float w    = caps(list, "API key", r.x + kPad, r.y + 138, 14, with_a(kInk, 0.5f));
@@ -718,14 +761,14 @@ void Dashboard::sync_qr() {
     }
 }
 
-float Dashboard::draw_qr(DrawList & list, float right, float cy) const {
+float Dashboard::draw_qr(DrawList & list, float right, float cy, float target_px) const {
     if (qr_size_ <= 0) {
         return 0;
     }
     // Whole pixels a module, with a quiet zone of two modules on white.
     const int   quiet = 2;
     const int   cells = qr_size_ + 2 * quiet;
-    const float cell  = std::max(2.0f, std::floor(132.0f / (float) cells));
+    const float cell  = std::max(2.0f, std::floor(target_px / (float) cells));
     const float side  = cell * (float) cells;
     const float x0    = std::floor(right - side);
     const float y0    = std::floor(cy - side * 0.5f);
@@ -813,14 +856,14 @@ void Dashboard::draw_activity(DrawList & list, const Rect & r) const {
         progress_.draw(c);
     }
 
-    // Figures along the bottom
+    // Figures along the bottom (spaced to avoid overlaps)
     const float base = r.y + r.h - 26;
     const float x    = r.x + kPad;
     if (generating && s.steps > 0 && s.step > 0) {
         draw_stat(list, "Speed", [&] { char t[32]; std::snprintf(t, sizeof(t), "%.2f s/it", s.step_s); return std::string(t); }(), x, base);
-        draw_stat(list, "Elapsed", seconds_text(s.job_s), x + 210, base);
+        draw_stat(list, "Elapsed", seconds_text(s.job_s), x + 236, base);
         const double left = s.step_s > 0 ? (double) (s.steps - s.step) * s.step_s : -1;
-        draw_stat(list, "Left", left >= 0 ? "~" + seconds_text(left) : "-", x + 410, base);
+        draw_stat(list, "Left", left >= 0 ? "~" + seconds_text(left) : "-", x + 432, base);
     } else if (generating) {
         draw_stat(list, "Elapsed", seconds_text(s.job_s), x, base);
     } else if (s.state == State::ready || s.state == State::stopped) {
@@ -838,30 +881,32 @@ void Dashboard::draw_image(DrawList & list, const Rect & r) const {
     const bool  generating        = s.state == State::generating;
     const bool  live              = generating && preview_.id != 0;
     const Picture * current       = nullptr;
+    const Texture * cur_tex       = nullptr;
     if (!pictures_.empty()) {
         const int idx = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
-        if (pictures_[idx].large.id != 0) {
-            current = &pictures_[idx];
-        } else if (pictures_[0].large.id != 0) {
-            current = &pictures_[0];
-        }
+        current       = &pictures_[idx];
+        cur_tex       = (current->large.id != 0) ? &current->large : ((current->thumb.id != 0) ? &current->thumb : nullptr);
     }
     draw_panel(list, r, kRadius, kViolet, live ? 0.7f : 0.15f);
 
     std::string name = "Cinema Studio Canvas";
     if (live) {
         name = "Live Generation Preview";
-    } else if (current != nullptr && !generating) {
+    } else if (cur_tex != nullptr && !generating) {
         name = (selected_picture_index_ > 0)
                    ? ("Gallery View (" + std::to_string(selected_picture_index_ + 1) + "/" +
                       std::to_string(pictures_.size()) + ")")
-                   : "Latest Masterpiece";
+                   : "Latest Creation";
     }
     caps(list, name, r.x + 28, r.y + 36, 16, kViolet);
-    const Texture * tex = live ? &preview_ : (current != nullptr ? &current->large : nullptr);
+    const Texture * tex = live ? &preview_ : cur_tex;
     if (tex != nullptr) {
         char size[48];
-        std::snprintf(size, sizeof(size), "%d x %d  %s  Native HDR", tex->width, tex->height, kDot);
+        if (!live && current != nullptr && current->is_video) {
+            std::snprintf(size, sizeof(size), "%d x %d  %s  Video", tex->width, tex->height, kDot);
+        } else {
+            std::snprintf(size, sizeof(size), "%d x %d", tex->width, tex->height);
+        }
         hui::ui::text(list, fonts_.mono, size, r.x + r.w - 28, r.y + 36, 18, with_a(kInk, kMuted), Align::right);
     }
 
@@ -970,13 +1015,17 @@ void Dashboard::draw_recent(DrawList & list, const Rect & r) const {
 void Dashboard::draw_memory(DrawList & list, const Rect & r) const {
     const AppStatus::Snapshot & s = snap_;
     draw_panel(list, r, kRadius, kRose, 0.0f);
-    caps(list, "Console Hardware Telemetry", r.x + 24, r.y + 32, 15, kRose);
+    caps(list, "Hardware Telemetry", r.x + 24, r.y + 32, 15, kRose);
 
-    const bool hot = !std::isnan(s.console.soc_c) && s.console.soc_c >= 80.0;
-    if (hot) {
-        caps(list, "ALERT: SoC >= 80C", r.x + r.w - 24, r.y + 32, 14, kRose, Align::right);
+    const float warn_c = s.thermal_warn_temp > 0 ? s.thermal_warn_temp : 80.0f;
+    if (std::isnan(s.console.soc_c)) {
+        caps(list, "SENSORS: STANDBY", r.x + r.w - 24, r.y + 32, 13, with_a(kInk, kFaint), Align::right);
+    } else if (s.console.soc_c >= warn_c) {
+        char alert_lbl[32];
+        std::snprintf(alert_lbl, sizeof(alert_lbl), "ALERT: >= %.0fC", warn_c);
+        caps(list, alert_lbl, r.x + r.w - 24, r.y + 32, 13, kRose, Align::right);
     } else {
-        caps(list, "THERMAL GUARDIAN: ACTIVE", r.x + r.w - 24, r.y + 32, 13, kLime, Align::right);
+        caps(list, "GUARDIAN: ACTIVE", r.x + r.w - 24, r.y + 32, 13, kLime, Align::right);
     }
 
     // VRAM readout & bar
@@ -1006,17 +1055,17 @@ void Dashboard::draw_memory(DrawList & list, const Rect & r) const {
     };
 
     Color soc_color = kLime;
-    const char * soc_sub = "NOMINAL";
+    const char * soc_sub = std::isnan(k.soc_c) ? "OFFLINE" : "NOMINAL";
     if (!std::isnan(k.soc_c)) {
-        if (k.soc_c >= 80.0) { soc_color = kRose; soc_sub = "CRITICAL"; }
-        else if (k.soc_c >= 70.0) { soc_color = kAmber; soc_sub = "ELEVATED"; }
+        if (k.soc_c >= warn_c) { soc_color = kRose; soc_sub = "CRITICAL"; }
+        else if (k.soc_c >= std::max(60.0f, warn_c - 10.0f)) { soc_color = kAmber; soc_sub = "ELEVATED"; }
     }
 
     const Gauge gauges[4] = {
         { "APU TEMP", reading(k.soc_c, "%.0f\xC2\xB0" "C"), soc_color, soc_sub },
-        { "FAN SPEED", reading(k.fan, "%.0f%%", 100), kCyan, "ACTIVE" },
-        { "POWER", reading(k.watts, "%.0f W"), kAmber, "DRAW" },
-        { "GPU LOAD", reading(k.job, "%.0f%%", 100), kViolet, "RENDER" },
+        { "FAN SPEED", reading(k.fan, "%.0f%%", 100), kCyan, std::isnan(k.fan) ? "OFFLINE" : "ACTIVE" },
+        { "POWER", reading(k.watts, "%.0f W"), kAmber, std::isnan(k.watts) ? "OFFLINE" : "DRAW" },
+        { "GPU LOAD", reading(k.job, "%.0f%%", 100), kViolet, std::isnan(k.job) ? "OFFLINE" : "RENDER" },
     };
 
     for (int i = 0; i < 4; i++) {
@@ -1026,24 +1075,6 @@ void Dashboard::draw_memory(DrawList & list, const Rect & r) const {
         caps(list, gauges[i].label, box.cx(), box.y + 24, 12, with_a(kInk, 0.6f), Align::center);
         hui::ui::text(list, fonts_.mono, gauges[i].val, box.cx(), box.y + 64, 26, gauges[i].accent, Align::center);
         caps(list, gauges[i].sub, box.cx(), box.y + 92, 10, with_a(gauges[i].accent, 0.8f), Align::center);
-    }
-}
-
-void Dashboard::draw_log_tile(DrawList & list, const Rect & r) const {
-    if (r.w <= 0 || r.h <= 0) return;
-    const AppStatus::Snapshot & s = snap_;
-    draw_panel(list, r, 24, kSteel, 0.0f);
-    caps(list, "Log", r.x + 24, r.y + 36, 17, kSteel);
-    const std::size_t shown = std::min<std::size_t>(s.lines.size(), 2);
-    float             y     = r.y + 62;
-    for (std::size_t i = s.lines.size() - shown; i < s.lines.size(); i++) {
-        const std::string text = log_text(s.lines[i]);
-        hui::ui::text(list, fonts_.mono, fonts_.mono.font->fit(text, 17, r.w - 48), r.x + 24, y, 17,
-                      with_a(kInk, 0.72f));
-        y += 24;
-    }
-    if (s.lines.empty()) {
-        hui::ui::text(list, fonts_.regular, "nothing logged yet", r.x + 24, y, 18, with_a(kInk, kFaint));
     }
 }
 
@@ -1059,28 +1090,31 @@ void Dashboard::draw_footer(DrawList & list) const {
     };
     const Cue cues[] = {
         { "TRIANGLE", "FAVORITE", kAmber },
-        { "CROSS", "GENERATE", kLime },
-        { "SQUARE", "FULLSCREEN GALLERY", kCyan },
-        { "CIRCLE", "AMBIENT / BACK", kViolet },
+        { "R2 / CROSS", "GENERATE", kLime },
+        { "SQUARE", "GALLERY", kCyan },
+        { "CIRCLE", "AMBIENT", kViolet },
         { "L1 / R1", "BROWSE", kCyan },
-        { "L-STICK", "POINTER", kSteel },
+        { "OPTIONS", "LOG", kSteel },
+        { "L-STICK / TOUCH", "CURSOR", kSteel },
     };
 
-    float x = bar.x + 20.0f;
+    float x = bar.x + 18.0f;
     const float cy = bar.cy();
     for (const auto & cue : cues) {
-        const float key_w = hui::ui::text(list, fonts_.mono, cue.key, 0, 0, 12, kClear) + 14.0f;
+        const float key_w = fonts_.mono.font->measure(cue.key, 12) + 14.0f;
         const Rect pill{ x, cy - 10.0f, key_w, 20.0f };
         list.rounded_rect(pill, 5.0f, with_a(cue.accent, 0.18f));
         list.bordered_rect(pill, 5.0f, kClear, 1.0f, with_a(cue.accent, 0.60f));
         hui::ui::text(list, fonts_.mono, cue.key, pill.cx(), pill.cy() + 4.0f, 12, cue.accent, Align::center);
 
-        x += key_w + 8.0f;
+        x += key_w + 6.0f;
         const float label_w = caps(list, cue.label, x, cy + 4.0f, 12, with_a(kInk, 0.85f), Align::left);
-        x += label_w + 24.0f;
+        x += label_w + 18.0f;
     }
 
-    caps(list, "PS5 DUALSENSE READY", bar.x + bar.w - 20.0f, cy + 4.0f, 11, with_a(kCyan, 0.65f), Align::right);
+    if (x < bar.x + bar.w - 180.0f) {
+        caps(list, "PS5 DUALSENSE", bar.x + bar.w - 20.0f, cy + 4.0f, 11, with_a(kCyan, 0.65f), Align::right);
+    }
 }
 
 void Dashboard::draw_cursor(DrawList & list) const {
@@ -1099,31 +1133,35 @@ void Dashboard::draw_fullscreen_gallery(DrawList & list) const {
     const Rect full{ 0, 0, 1920, 1080 };
     list.rounded_rect(full, 0, Color::rgb(0x080c18, 1.0f));
 
-    if (pictures_.empty()) {
-        hui::ui::text(list, fonts_.regular, "No creations found in gallery yet", full.cx(), full.cy(), 28,
-                      with_a(kInk, kFaint), Align::center);
-        return;
-    }
-
-    const int idx = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
-    const Picture & p = pictures_[idx];
-    const Texture * tex = (p.large.id != 0) ? &p.large : ((p.thumb.id != 0) ? &p.thumb : nullptr);
-
-    if (tex != nullptr) {
-        const Rect view_area{ 48, 80, 1824, 880 };
-        list.image(tex->id, contain(view_area, tex->width, tex->height), hui::gfx::kFullUv, Color{ 1, 1, 1, 1 }, 12);
-    }
-
-    // Top metadata bar
+    // Top metadata bar (always rendered so exit cues remain visible even when empty)
     const Rect top_bar{ 96, 20, 1728, 48 };
     list.rounded_rect(top_bar, 14, Color::rgb(0x0e1424, 0.90f));
     list.bordered_rect(top_bar, 14, kClear, 1.0f, with_a(kCyan, 0.40f));
-    char count_str[64];
-    std::snprintf(count_str, sizeof(count_str), "CINEMA GALLERY (%d of %d)", idx + 1, static_cast<int>(pictures_.size()));
-    caps(list, count_str, top_bar.x + 24, top_bar.cy() + 5, 14, kCyan);
 
-    const std::string pr = p.prompt.empty() ? "Machete Studio Creation" : p.prompt;
-    hui::ui::text(list, fonts_.regular, fonts_.regular.font->fit(pr, 18, 1100), top_bar.x + 280, top_bar.cy() + 6, 18, with_a(kInk, 0.9f));
+    if (pictures_.empty()) {
+        caps(list, "CINEMA GALLERY (0 OF 0)", top_bar.x + 24, top_bar.cy() + 5, 14, kCyan);
+        hui::ui::text(list, fonts_.regular, "No creations found in gallery yet", full.cx(), full.cy(), 28,
+                      with_a(kInk, kFaint), Align::center);
+    } else {
+        const int idx = std::clamp(selected_picture_index_, 0, static_cast<int>(pictures_.size()) - 1);
+        const Picture & p = pictures_[idx];
+        const Texture * tex = (p.large.id != 0) ? &p.large : ((p.thumb.id != 0) ? &p.thumb : nullptr);
+
+        if (tex != nullptr) {
+            const Rect view_area{ 48, 80, 1824, 880 };
+            list.image(tex->id, contain(view_area, tex->width, tex->height), hui::gfx::kFullUv, Color{ 1, 1, 1, 1 }, 12);
+        }
+
+        char count_str[64];
+        std::snprintf(count_str, sizeof(count_str), "GALLERY (%d / %d)%s",
+                      idx + 1, static_cast<int>(pictures_.size()), p.is_video ? " VIDEO" : "");
+        const float count_w = caps(list, count_str, top_bar.x + 24, top_bar.cy() + 5, 14, kCyan);
+        const float pr_x    = top_bar.x + 24 + count_w + 28.0f;
+        const float pr_room = std::max(120.0f, (top_bar.x + top_bar.w - 24.0f) - pr_x);
+        const std::string pr = p.prompt.empty() ? "Machete Studio Creation" : p.prompt;
+        hui::ui::text(list, fonts_.regular, fonts_.regular.font->fit(pr, 18, pr_room), pr_x, top_bar.cy() + 6, 18,
+                      with_a(kInk, 0.9f));
+    }
 
     // Bottom controller cues bar
     const Rect bot_bar{ 96, 988, 1728, 48 };
@@ -1134,14 +1172,14 @@ void Dashboard::draw_fullscreen_gallery(DrawList & list) const {
     const Cue cues[] = {
         { "L1 / R1", "PREV / NEXT", kCyan },
         { "TRIANGLE", "FAVORITE", kAmber },
-        { "CROSS", "GENERATE", kLime },
-        { "CIRCLE", "BACK TO STUDIO", kRose },
-        { "L-STICK", "POINTER", kSteel },
+        { "R2", "REGENERATE", kLime },
+        { "CIRCLE / SQUARE", "BACK TO STUDIO", kRose },
+        { "L-STICK / TOUCH", "CURSOR", kSteel },
     };
     float x = bot_bar.x + 24.0f;
     const float cy = bot_bar.cy();
     for (const auto & cue : cues) {
-        const float key_w = hui::ui::text(list, fonts_.mono, cue.key, 0, 0, 12, kClear) + 14.0f;
+        const float key_w = fonts_.mono.font->measure(cue.key, 12) + 14.0f;
         const Rect pill{ x, cy - 10.0f, key_w, 20.0f };
         list.rounded_rect(pill, 5.0f, with_a(cue.accent, 0.18f));
         list.bordered_rect(pill, 5.0f, kClear, 1.0f, with_a(cue.accent, 0.60f));
@@ -1149,23 +1187,37 @@ void Dashboard::draw_fullscreen_gallery(DrawList & list) const {
 
         x += key_w + 8.0f;
         const float label_w = caps(list, cue.label, x, cy + 4.0f, 12, with_a(kInk, 0.85f), Align::left);
-        x += label_w + 28.0f;
+        x += label_w + 26.0f;
     }
 }
 
 void Dashboard::move_cursor(float stick_x, float stick_y, float dt) {
     cursor_active_ = true;
     cursor_timer_  = 6.0f;
+    idle_time_     = 0.0f;
     const float speed = 1400.0f;
     cursor_x_ = std::clamp(cursor_x_ + (stick_x / 128.0f) * speed * dt, 10.0f, 1910.0f);
     cursor_y_ = std::clamp(cursor_y_ + (stick_y / 128.0f) * speed * dt, 10.0f, 1070.0f);
 }
 
+void Dashboard::set_cursor_pos(float x, float y) {
+    cursor_active_ = true;
+    cursor_timer_  = 6.0f;
+    idle_time_     = 0.0f;
+    cursor_x_ = std::clamp(x, 10.0f, 1910.0f);
+    cursor_y_ = std::clamp(y, 10.0f, 1070.0f);
+}
+
 bool Dashboard::handle_cursor_click() {
+    if (screensaver_active_) {
+        wake_screensaver();
+        return true;
+    }
     if (!cursor_active()) {
         return false;
     }
     cursor_timer_ = 6.0f;
+    idle_time_    = 0.0f;
 
     // 1. Fullscreen Gallery interaction
     if (fullscreen_gallery_) {

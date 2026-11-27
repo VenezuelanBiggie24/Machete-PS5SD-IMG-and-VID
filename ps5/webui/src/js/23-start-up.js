@@ -224,6 +224,8 @@
     $('lb-next').onclick = function () { lbStep(1); };
     document.onkeydown = onKey;
     try { markPreset(); } catch (e) {}
+    try { if (typeof syncAspectGrid === 'function') syncAspectGrid(); } catch (e) {}
+    try { if ($('prompt') && typeof Event === 'function') $('prompt').dispatchEvent(new Event('input')); } catch (e) {}
     try { summary(); } catch (e) {}
     try { setPill(); } catch (e) {}
     try { health(); } catch (e) {}

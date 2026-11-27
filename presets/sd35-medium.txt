@@ -2,6 +2,10 @@
 # defaults: steps=24 cfg=4.5 width=1024 height=1024 sampler=euler
 --diffusion-model
 diffusion_models/sd3.5_medium-Q8_0.gguf
+--clip_l
+text_encoders/clip_l.safetensors
+--clip_g
+text_encoders/clip_g.safetensors
 --t5xxl
 text_encoders/t5-v1_1-xxl-encoder-Q4_K_M.gguf
 --vae

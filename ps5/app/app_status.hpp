@@ -42,10 +42,12 @@ class AppStatus {
         std::vector<uint8_t> rgb;
     };
 
-    // A finished image: where it was saved and the prompt that made it.
+    // A finished creation: where it was saved, the prompt that made it, and optional JPEG thumbnail path for videos.
     struct Result {
         std::string path;
         std::string prompt;
+        std::string thumb_path;
+        bool        is_video = false;
     };
 
     // The console's readings for the screen (console_stats.hpp), NaN for what
@@ -80,6 +82,9 @@ class AppStatus {
         uint64_t                 preview_serial = 0;  // grows with every new preview
         std::vector<std::string> lines;         // the log's last lines, oldest first
         bool                     tv_images = true;  // false: the screen shows no images and no prompts
+        bool                     screensaver_enabled = true;
+        int                      screensaver_timeout_s = 60;
+        float                    thermal_warn_temp = 80.0f;
         std::string              api_key;       // the API key to show, or empty (none, or hidden)
         Console                  console;
     };
@@ -87,10 +92,11 @@ class AppStatus {
     void set_phase(std::string phase, std::string detail = {});
     void set_progress(int step, int steps, float step_s);
     void set_memory(double free_gib, double pool_gib);
-    void set_result(std::string path);
-    void add_existing_result(std::string path, std::string prompt);
+    void set_result(std::string path, std::string thumb_path = {}, bool is_video = false);
+    void add_existing_result(std::string path, std::string prompt, std::string thumb_path = {}, bool is_video = false);
     void set_model(std::string name);
     void set_tv_images(bool shown);
+    void set_ui_settings(bool screensaver, int timeout_s, float warn_temp);
     // The API key the screen shows; empty for none.
     void set_api_key(std::string key);
     // Where a browser reaches the server. The address is whatever should be

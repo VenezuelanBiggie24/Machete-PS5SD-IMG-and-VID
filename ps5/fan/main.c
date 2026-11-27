@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <time.h>
@@ -40,7 +41,8 @@
 
 #define PROCESS_NAME "ps5sd-fan.elf"
 #define PORT 9075
-#define STATE_FILE "/data/PS5SD/fan-state.txt"
+#define STATE_FILE_PS5SD "/data/PS5SD/fan-state.txt"
+#define STATE_FILE_MACHETE "/data/MacheteAI/fan-state.txt"
 #define FAN_GET_AUTOSERVO 0xC01C8F08UL
 #define FAN_SET_AUTOSERVO 0xC01C8F07UL
 #define FAN_GET_EXTENDED 0xC0148F09UL
@@ -130,22 +132,32 @@ static int write_target(int fd, int t) {
   return back[5] == t ? 0 : -1;
 }
 
+static const char *state_file_path(void) {
+  struct stat st;
+  if (stat("/data/PS5SD", &st) == 0 && S_ISDIR(st.st_mode)) return STATE_FILE_PS5SD;
+  mkdir("/data/MacheteAI", 0777);
+  return STATE_FILE_MACHETE;
+}
+
 static void save_state(int stock_c, int written) {
+  const char *sf = state_file_path();
+  char tmp[128];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", sf);
   if (written >= stock_c) {
-    unlink(STATE_FILE);
+    unlink(sf);
     return;
   }
-  FILE *f = fopen(STATE_FILE ".tmp", "w");
+  FILE *f = fopen(tmp, "w");
   if (f == NULL) return;
   fprintf(f, "%d %d\n", stock_c, written);
   fclose(f);
-  rename(STATE_FILE ".tmp", STATE_FILE);
+  rename(tmp, sf);
 }
 
 /* The stock target a crashed instance noted, when the console still has the target it wrote. */
 static int noted_stock(int target_now) {
   int s = -1, w = -1;
-  FILE *f = fopen(STATE_FILE, "r");
+  FILE *f = fopen(state_file_path(), "r");
   if (f == NULL) return -1;
   if (fscanf(f, "%d %d", &s, &w) != 2) s = -1;
   fclose(f);
@@ -200,14 +212,17 @@ static void *control(void *arg) {
     }
     memset(ext, 0, sizeof(ext));
     uint32_t d = 0, f = 0;
-    if (ioctl(fd, FAN_GET_EXTENDED, ext) == 0) {
+    int got_ext = (ioctl(fd, FAN_GET_EXTENDED, ext) == 0);
+    if (got_ext) {
       memcpy(&d, ext + 12, 4);
       memcpy(&f, ext + 16, 4);
     }
     pthread_mutex_lock(&lock);
     current = t;
-    duty = (int)d;
-    filtered = f / 256.0;
+    if (got_ext) {
+      duty = (int)d;
+      filtered = f / 256.0;
+    }
     pthread_mutex_unlock(&lock);
     if (end && t >= stock_c) {
       log_line(gone ? "no word from PS5SD; stock target back, ending" : "quiet: stock target back, ending");

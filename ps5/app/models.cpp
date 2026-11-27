@@ -253,6 +253,8 @@ ModelEntry ModelLibrary::parse_preset(const std::string & id, const std::string 
                 e.defaults = parse_defaults(value);
             } else if (key == "base") {
                 e.base = value;
+            } else if (key == "lora") {
+                e.default_lora = value;
             } else if (key == "prompt") {
                 e.prompt_starter = value;
             } else if (key == "negative") {
@@ -260,9 +262,22 @@ ModelEntry ModelLibrary::parse_preset(const std::string & id, const std::string 
             }
             continue;
         }
-        // A relative path after a model option comes from the models directory.
+        // A relative path after a model option comes from the models directory (or extra_models_dirs fallback).
         if (!e.args.empty() && is_model_path_option(e.args.back()) && line[0] != '/' && line[0] != '-') {
-            line = (fs::u8path(models_dir) / fs::u8path(line)).lexically_normal().u8string();
+            fs::path resolved = (fs::u8path(models_dir) / fs::u8path(line)).lexically_normal();
+            if (!is_file(resolved)) {
+                for (const auto & extra : extra_models_dirs) {
+                    if (extra.empty()) {
+                        continue;
+                    }
+                    const fs::path cand = (fs::u8path(extra) / fs::u8path(line)).lexically_normal();
+                    if (is_file(cand)) {
+                        resolved = cand;
+                        break;
+                    }
+                }
+            }
+            line = resolved.u8string();
         }
         e.args.push_back(line);
     }
@@ -369,18 +384,48 @@ bool ModelLibrary::remove(const std::string & id_in, const std::vector<std::stri
         error = "not a model name: " + id;
         return false;
     }
-    const fs::path root   = fs::u8path(models_dir).lexically_normal();
-    const auto     inside = [&](const std::string & f) {
-        const fs::path rel = fs::u8path(f).lexically_normal().lexically_relative(root);
-        return !rel.empty() && rel.is_relative() && *rel.begin() != "..";
+    auto inside = [&](const std::string & f) {
+        const fs::path norm_f = fs::u8path(f).lexically_normal();
+        auto           in_dir = [&](const std::string & dir) {
+            if (dir.empty()) {
+                return false;
+            }
+            const fs::path rel = norm_f.lexically_relative(fs::u8path(dir).lexically_normal());
+            return !rel.empty() && rel.is_relative() && *rel.begin() != "..";
+        };
+        if (in_dir(models_dir)) {
+            return true;
+        }
+        for (const auto & extra : extra_models_dirs) {
+            if (in_dir(extra)) {
+                return true;
+            }
+        }
+        return false;
     };
     const auto     norm      = [](const std::string & f) { return fs::u8path(f).lexically_normal().u8string(); };
     const fs::path preset    = fs::u8path(presets_dir) / fs::u8path(id + ".txt");
     const bool     is_preset = is_file(preset);
-    const fs::path file      = fs::u8path(models_dir) / fs::u8path(id);
+    fs::path       file      = fs::u8path(models_dir) / fs::u8path(id);
     if (!is_preset && !(is_checkpoint_name(id) && is_file(file))) {
-        error = "no model " + id + " in " + models_dir + " or " + presets_dir;
-        return false;
+        bool found_extra = false;
+        if (is_checkpoint_name(id)) {
+            for (const auto & extra : extra_models_dirs) {
+                if (extra.empty()) {
+                    continue;
+                }
+                const fs::path cand = fs::u8path(extra) / fs::u8path(id);
+                if (is_file(cand)) {
+                    file        = cand;
+                    found_extra = true;
+                    break;
+                }
+            }
+        }
+        if (!found_extra) {
+            error = "no model " + id + " in " + models_dir + " or " + presets_dir;
+            return false;
+        }
     }
     // The files every other preset names, with that preset's id; the variants
     // of this entry ("# base: <id>") go with it and do not count.
@@ -750,6 +795,7 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "part", e.kind == "file" && !e.files.empty() ? net_part(e.files[0]) : "" },
                          { "prompt", e.prompt_starter },
                          { "negative", e.negative_starter },
+                         { "default_lora", e.default_lora },
                          { "defaults", defaults } });
     }
     nlohmann::json load_error = nullptr;
@@ -1200,8 +1246,12 @@ bool apply_settings(const std::string & body, AppSettings & settings, std::strin
     if (j.contains("telegram_token") && j["telegram_token"].is_string()) {
         next.telegram_token = j["telegram_token"].get<std::string>();
     }
-    if (j.contains("telegram_chat_id") && j["telegram_chat_id"].is_string()) {
-        next.telegram_chat_id = j["telegram_chat_id"].get<std::string>();
+    if (j.contains("telegram_chat_id")) {
+        if (j["telegram_chat_id"].is_string()) {
+            next.telegram_chat_id = j["telegram_chat_id"].get<std::string>();
+        } else if (j["telegram_chat_id"].is_number_integer()) {
+            next.telegram_chat_id = std::to_string(j["telegram_chat_id"].get<long long>());
+        }
     }
     if (j.contains("thermal_warn_temp") && j["thermal_warn_temp"].is_number_integer()) {
         next.thermal_warn_temp = j["thermal_warn_temp"].get<int>();

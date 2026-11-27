@@ -263,7 +263,7 @@
       }
       var it = list[k];
       var caption = it.title || it.prompt || it.name;
-      req('POST', '/ps5sd/v1/app/companion/send', JSON.stringify({ file: it.name, caption: caption }), function (code, data) {
+      req('POST', '/ps5sd/v1/app/companion/send', { file: it.name, caption: caption }, function (code, data) {
         if (code === 200 && data && data.ok) sent++;
         k++;
         setTimeout(next, 500);
@@ -478,7 +478,7 @@
       if (k === 46) { askDeleteImage(); return false; }
       if (k === 9) {
         // keep Tab inside the viewer
-        var ring = [$('lb-prev'), $('lb-dl'), $('lb-open'), $('lb-up'), $('lb-edit'), $('lb-guide'), $('lb-label'), $('lb-del'), $('lb-close'),
+        var ring = [$('lb-prev'), $('lb-dl'), $('lb-open'), $('lb-telegram'), $('lb-up'), $('lb-edit'), $('lb-guide'), $('lb-label'), $('lb-del'), $('lb-close'),
           $('lb-next'), $('lb-cp'), $('lb-cn'), $('lb-ca'), $('lb-use')];
         var live = [];
         for (var i = 0; i < ring.length; i++) if (!ring[i].disabled && ring[i].style.display !== 'none' && ring[i].offsetParent !== null) live.push(ring[i]);

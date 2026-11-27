@@ -55,17 +55,9 @@ namespace catalog_data {
     { "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", \
       "text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", 2497281120ull, 0 }
 
-#define PS5SD_LTX_T5                                                                                      \
+#define PS5SD_T5XXL                                                                                       \
     { "https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf/resolve/main/t5-v1_1-xxl-encoder-Q4_K_M.gguf", \
       "text_encoders/t5-v1_1-xxl-encoder-Q4_K_M.gguf", 2896123072ull, 0 }
-
-#define PS5SD_SANA_LLM                                                                                    \
-    { "https://huggingface.co/bartowski/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf",      \
-      "text_encoders/gemma-2-2b-it-Q4_K_M.gguf", 1708582752ull, 0 }
-
-#define PS5SD_SANA_VAE                                                                                    \
-    { "https://huggingface.co/mit-han-lab/dc-ae-f32c32-sana-1.0/resolve/main/model.safetensors",         \
-      "vae/dc-ae-f32c32-sana-1.0.safetensors", 104857600ull, 0 }
 
 #define PS5SD_SD35_VAE                                                                                    \
     { "https://huggingface.co/Shio-Koube/SD-3.5-vae/resolve/main/diffusion_pytorch_model.safetensors",    \
@@ -300,31 +292,6 @@ inline std::vector<CatalogEntry> entries() {
             "",
         },
         {
-            "sdxl-photomaker",
-            "SDXL Base 1.0 + PhotoMaker Face Lock",
-            "SDXL with PhotoMaker: upload a portrait photo and generate new scenes preserving facial identity. 6.0 GB.",
-            {
-                { "https://huggingface.co/gpustack/stable-diffusion-xl-base-1.0-GGUF/resolve/main/stable-diffusion-xl-base-1.0-Q8_0.gguf",
-                  "stable-diffusion-xl-base-1.0-Q8_0.gguf", 5040957760ull, 0 },
-                PS5SD_SDXL_VAE,
-                { "https://huggingface.co/bssrdf/PhotoMaker/resolve/main/photomaker-v1.safetensors",
-                  "models/photomaker-v1.safetensors", 933571072ull, 0 },
-            },
-            "# name: SDXL Base 1.0 + PhotoMaker Face Lock\n"
-            "# defaults: steps=20 cfg=6 width=1024 height=1024 sampler=euler\n"
-            "-m\n"
-            "stable-diffusion-xl-base-1.0-Q8_0.gguf\n"
-            "--vae\n"
-            "vae/sdxl_vae_fp16_fix.safetensors\n"
-            "--photo-maker\n"
-            "models/photomaker-v1.safetensors\n"
-            "--vae-tiling\n"
-            "--vae-tile-size\n"
-            "640\n",
-            false,
-            "face identity preservation",
-        },
-        {
             "sdxl-canny",
             "SDXL Base 1.0 (Q8_0) + Canny ControlNet",
             "SDXL with a ControlNet: the edges of a guide image (Canny) set the layout of the new one. 7.9 GB.",
@@ -510,18 +477,17 @@ inline std::vector<CatalogEntry> entries() {
                   "wan_2.1_vae.safetensors",
                   "vae/wan_2.1_vae.safetensors", 253815318ull, 0 },
                 { "https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors",
-                  "loras/Wan21_CausVid_1.3B_lora.safetensors", 91233416ull, 0 },
+                  "Wan21_CausVid_1.3B_lora.safetensors", 91233416ull, 0, "loras" },
             },
             "# name: Wan 2.1 Fast Video (CausVid 4-Step)\n"
             "# defaults: steps=4 cfg=1 width=832 height=480 sampler=euler\n"
+            "# lora: Wan21_CausVid_1.3B_lora.safetensors\n"
             "--diffusion-model\n"
             "diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors\n"
             "--t5xxl\n"
             "text_encoders/umt5-xxl-encoder-Q4_K_M.gguf\n"
             "--vae\n"
             "vae/wan_2.1_vae.safetensors\n"
-            "--lora-model\n"
-            "loras/Wan21_CausVid_1.3B_lora.safetensors\n"
             "--vae-tiling\n"
             "--vae-tile-size\n"
             "256\n"
@@ -543,19 +509,18 @@ inline std::vector<CatalogEntry> entries() {
             {
                 { "https://huggingface.co/gpustack/stable-diffusion-xl-base-1.0-GGUF/resolve/main/"
                   "stable-diffusion-xl-base-1.0-Q8_0.gguf",
-                  "stable-diffusion-xl-base-1.0-Q8_0.gguf", 4873718560ull, 0 },
+                  "stable-diffusion-xl-base-1.0-Q8_0.gguf", 5040957760ull, 0 },
                 PS5SD_SDXL_VAE,
                 { "https://huggingface.co/ByteDance/SDXL-Lightning/resolve/main/sdxl_lightning_8step_lora.safetensors",
-                  "loras/sdxl_lightning_8step_lora.safetensors", 393854592ull, 0 },
+                  "sdxl_lightning_8step_lora.safetensors", 393854592ull, 0, "loras" },
             },
             "# name: SDXL Lightning 8-Step (Turbo Image)\n"
-            "# defaults: steps=8 cfg=1.5 width=1024 height=1024 sampler=euler\n"
+            "# defaults: steps=8 cfg=1 width=1024 height=1024 sampler=euler scheduler=sgm_uniform\n"
+            "# lora: sdxl_lightning_8step_lora.safetensors\n"
             "-m\n"
             "stable-diffusion-xl-base-1.0-Q8_0.gguf\n"
             "--vae\n"
             "vae/sdxl_vae_fp16_fix.safetensors\n"
-            "--lora-model\n"
-            "loras/sdxl_lightning_8step_lora.safetensors\n"
             "--vae-tiling\n"
             "--vae-tile-size\n"
             "640\n",
@@ -601,91 +566,27 @@ inline std::vector<CatalogEntry> entries() {
             "video from a picture",
         },
         {
-            "ltx-video-2b",
-            "LTX-Video 2B (Q8_0)",
-            "Fast distilled video model (8-12 steps). Supports camera controls. 5.0 GB.",
-            {
-                { "https://huggingface.co/city96/LTX-Video-0.9.6-distilled-gguf/resolve/main/ltxv-2b-0.9.6-distilled-04-25-Q8_0.gguf",
-                  "diffusion_models/ltxv-2b-distilled-Q8_0.gguf", 2087907840ull, 0 },
-                PS5SD_LTX_T5,
-            },
-            "# name: LTX-Video 2B (Q8_0)\n"
-            "# defaults: steps=10 cfg=3 width=768 height=512 sampler=euler\n"
-            "--diffusion-model\n"
-            "diffusion_models/ltxv-2b-distilled-Q8_0.gguf\n"
-            "--llm\n"
-            "text_encoders/t5-v1_1-xxl-encoder-Q4_K_M.gguf\n"
-            "--vae-tiling\n"
-            "--vae-tile-size\n"
-            "512\n"
-            "--flash-attn\n"
-            "on\n"
-            "--video-frames\n"
-            "33\n"
-            "--fps\n"
-            "24\n",
-            false,
-            "fast distilled video",
-        },
-        {
-            "sana-1.6b",
-            "Sana 1.6B (1024px)",
-            "Linear attention diffusion model with Gemma 2B. Fast 1024x1024 generation in 14-20 steps. 3.4 GB.",
-            {
-                { "https://huggingface.co/Efficient-Large-Model/Sana_1600M_1024px_diffusers/resolve/main/transformer/diffusion_pytorch_model.safetensors",
-                  "diffusion_models/sana_1600M_1024px.safetensors", 3208971656ull, 0 },
-                PS5SD_SANA_LLM,
-                PS5SD_SANA_VAE,
-            },
-            "# name: Sana 1.6B (1024px)\n"
-            "# defaults: steps=18 cfg=4.5 width=1024 height=1024 sampler=euler\n"
-            "--diffusion-model\n"
-            "diffusion_models/sana_1600M_1024px.safetensors\n"
-            "--llm\n"
-            "text_encoders/gemma-2-2b-it-Q4_K_M.gguf\n"
-            "--vae\n"
-            "vae/dc-ae-f32c32-sana-1.0.safetensors\n"
-            "--vae-tiling\n"
-            "--vae-tile-size\n"
-            "512\n",
-            false,
-            "fast linear attention 1024px",
-        },
-        {
-            "sana-0.6b",
-            "Sana 0.6B (512px)",
-            "Ultra-lightweight linear attention model for rapid 512x512 drafts in 12-14 steps. 2.4 GB.",
-            {
-                { "https://huggingface.co/Efficient-Large-Model/Sana_600M_512px_diffusers/resolve/main/transformer/diffusion_pytorch_model.safetensors",
-                  "diffusion_models/sana_600M_512px.safetensors", 2367054536ull, 0 },
-                PS5SD_SANA_LLM,
-                PS5SD_SANA_VAE,
-            },
-            "# name: Sana 0.6B (512px)\n"
-            "# defaults: steps=14 cfg=4.5 width=512 height=512 sampler=euler\n"
-            "--diffusion-model\n"
-            "diffusion_models/sana_600M_512px.safetensors\n"
-            "--llm\n"
-            "text_encoders/gemma-2-2b-it-Q4_K_M.gguf\n"
-            "--vae\n"
-            "vae/dc-ae-f32c32-sana-1.0.safetensors\n",
-            false,
-            "fast drafts",
-        },
-        {
             "sd35-medium",
             "SD 3.5 Medium (Q8_0)",
-            "Stable Diffusion 3.5 Medium with MMDiT architecture and improved prompt following. 6.4 GB.",
+            "Stable Diffusion 3.5 Medium with MMDiT architecture, full CLIP-L/G + T5-XXL encoders, and improved prompt following. 7.6 GB.",
             {
                 { "https://huggingface.co/city96/stable-diffusion-3.5-medium-gguf/resolve/main/sd3.5_medium-Q8_0.gguf",
                   "diffusion_models/sd3.5_medium-Q8_0.gguf", 2855825856ull, 0 },
-                PS5SD_LTX_T5,
+                { "https://huggingface.co/Comfy-Org/stable-diffusion-3.5-fp8/resolve/main/text_encoders/clip_l.safetensors",
+                  "text_encoders/clip_l.safetensors", 246144152ull, 0 },
+                { "https://huggingface.co/Comfy-Org/stable-diffusion-3.5-fp8/resolve/main/text_encoders/clip_g.safetensors",
+                  "text_encoders/clip_g.safetensors", 1389382176ull, 0 },
+                PS5SD_T5XXL,
                 PS5SD_SD35_VAE,
             },
             "# name: SD 3.5 Medium (Q8_0)\n"
             "# defaults: steps=24 cfg=4.5 width=1024 height=1024 sampler=euler\n"
             "--diffusion-model\n"
             "diffusion_models/sd3.5_medium-Q8_0.gguf\n"
+            "--clip_l\n"
+            "text_encoders/clip_l.safetensors\n"
+            "--clip_g\n"
+            "text_encoders/clip_g.safetensors\n"
             "--t5xxl\n"
             "text_encoders/t5-v1_1-xxl-encoder-Q4_K_M.gguf\n"
             "--vae\n"
@@ -694,22 +595,7 @@ inline std::vector<CatalogEntry> entries() {
             "--vae-tile-size\n"
             "512\n",
             false,
-            "high detail and prompt following",
-        },
-        {
-            "kokoro-82m",
-            "Kokoro 82M (Audio / TTS)",
-            "Ultra-compact high-quality speech and audio synthesis model (82M parameters). 327 MB.",
-            {
-                { "https://huggingface.co/prince-canuma/Kokoro-82M/resolve/main/kokoro-v1_0.safetensors",
-                  "audio_models/kokoro-v0_19.safetensors", 327115152ull, 0 },
-            },
-            "# name: Kokoro 82M (Audio / TTS)\n"
-            "# defaults: voice=af_heart speed=1.0\n"
-            "--audio-model\n"
-            "audio_models/kokoro-v0_19.safetensors\n",
-            false,
-            "voice and audio synthesis",
+            "",
         },
     };
 }
@@ -717,9 +603,8 @@ inline std::vector<CatalogEntry> entries() {
 #undef PS5SD_SDXL_VAE
 #undef PS5SD_KLEIN_LLM
 #undef PS5SD_KLEIN_VAE
-#undef PS5SD_LTX_T5
-#undef PS5SD_SANA_LLM
-#undef PS5SD_SANA_VAE
+#undef PS5SD_QWEN3_4B
+#undef PS5SD_T5XXL
 #undef PS5SD_SD35_VAE
 
 }  // namespace catalog_data

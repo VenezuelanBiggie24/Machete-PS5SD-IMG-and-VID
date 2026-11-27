@@ -433,8 +433,10 @@ const CatalogEntry * find_catalog(const std::string & id) {
     return nullptr;
 }
 
-bool catalog_file_present(const CatalogFile & f, const std::string & models_dir) {
-    const fs::path p = fs::u8path(models_dir) / fs::u8path(f.dest);
+bool catalog_file_present(const CatalogFile & f, const std::string & models_dir, const std::string & loras_dir) {
+    const bool is_lora = (f.kind != nullptr && std::string(f.kind) == "loras" && !loras_dir.empty());
+    const fs::path base = fs::u8path(is_lora ? loras_dir : models_dir);
+    const fs::path p    = base / fs::u8path(f.dest);
     return is_file_of_size(p, f.bytes) || (f.alt_bytes != 0 && is_file_of_size(p, f.alt_bytes));
 }
 
@@ -469,16 +471,16 @@ std::vector<std::string> update_catalog_presets(const std::string & presets_dir)
     return updated;
 }
 
-bool catalog_files_present(const CatalogEntry & e, const std::string & models_dir) {
+bool catalog_files_present(const CatalogEntry & e, const std::string & models_dir, const std::string & loras_dir) {
     for (const CatalogFile & f : e.files) {
-        if (!catalog_file_present(f, models_dir)) {
+        if (!catalog_file_present(f, models_dir, loras_dir)) {
             return false;
         }
     }
     return true;
 }
 
-std::string catalog_json(const std::string & models_dir, const std::string & presets_dir) {
+std::string catalog_json(const std::string & models_dir, const std::string & presets_dir, const std::string & loras_dir) {
     json list = json::array();
     for (const CatalogEntry & e : catalog()) {
         json     files = json::array();
@@ -486,11 +488,12 @@ std::string catalog_json(const std::string & models_dir, const std::string & pre
         for (const CatalogFile & f : e.files) {
             files.push_back({ { "url", f.url },
                               { "dest", f.dest },
+                              { "kind", f.kind ? f.kind : "models" },
                               { "bytes", f.bytes },
-                              { "installed", catalog_file_present(f, models_dir) } });
+                              { "installed", catalog_file_present(f, models_dir, loras_dir) } });
             bytes += f.bytes;
         }
-        const bool installed = catalog_files_present(e, models_dir) &&
+        const bool installed = catalog_files_present(e, models_dir, loras_dir) &&
                                is_file(fs::u8path(presets_dir) / fs::u8path(std::string(e.id) + ".txt"));
         list.push_back({ { "id", e.id },
                          { "name", e.name },

@@ -61,16 +61,38 @@ class Dashboard {
     bool log_open() const { return log_open_; }
 
     // Toggles ambient gallery screensaver mode on TV.
-    void toggle_screensaver() { screensaver_active_ = !screensaver_active_; if (!screensaver_active_) idle_time_ = 0.0f; }
+    void toggle_screensaver() {
+        if (pictures_.empty()) {
+            screensaver_active_ = false;
+            return;
+        }
+        screensaver_active_ = !screensaver_active_;
+        if (!screensaver_active_) idle_time_ = 0.0f;
+    }
     bool screensaver_active() const { return screensaver_active_; }
+    void wake_screensaver() {
+        idle_time_ = 0.0f;
+        screensaver_active_ = false;
+    }
+    void note_input() {
+        idle_time_ = 0.0f;
+    }
 
     // Fullscreen Cinema Gallery mode on TV.
-    void toggle_fullscreen() { fullscreen_gallery_ = !fullscreen_gallery_; }
+    void toggle_fullscreen() {
+        if (pictures_.empty()) {
+            fullscreen_gallery_ = false;
+            return;
+        }
+        fullscreen_gallery_ = !fullscreen_gallery_;
+    }
     bool fullscreen_gallery() const { return fullscreen_gallery_; }
     void close_fullscreen() { fullscreen_gallery_ = false; }
+    bool has_pictures() const { return !pictures_.empty(); }
 
     // On-screen virtual pointer cursor controlled by DualSense analog stick or touchpad.
     void move_cursor(float stick_x, float stick_y, float dt);
+    void set_cursor_pos(float x, float y);
     bool cursor_active() const { return cursor_active_ && cursor_timer_ > 0.0f; }
     float cursor_x() const { return cursor_x_; }
     float cursor_y() const { return cursor_y_; }
@@ -112,14 +134,16 @@ class Dashboard {
         int      width  = 0;
         int      height = 0;
     };
-    // A finished image the dashboard has met: its thumbnail, and the large
-    // picture while it is the newest.
+    // A finished creation the dashboard has met: its thumbnail, and the large
+    // picture while it is the active selection.
     struct Picture {
         std::string path;
+        std::string thumb_path;
         std::string prompt;
         Texture     thumb;
         Texture     large;
-        bool        failed = false;
+        bool        is_video = false;
+        bool        failed   = false;
     };
 
     bool load_font(const std::string & path, hui::gfx::Font & font, hui::ui::FontRef & ref);
@@ -135,11 +159,10 @@ class Dashboard {
     void draw_server(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
     void sync_qr();
     // The QR code of the web UI's address, its right edge at right, centred on cy; its width.
-    float draw_qr(hui::gfx::DrawList & list, float right, float cy) const;
+    float draw_qr(hui::gfx::DrawList & list, float right, float cy, float target_px = 132.0f) const;
     void draw_activity(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
     void draw_image(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
     void draw_recent(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
-    void draw_log_tile(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
     void draw_memory(hui::gfx::DrawList & list, const hui::gfx::Rect & r) const;
     void draw_footer(hui::gfx::DrawList & list) const;
     void draw_cursor(hui::gfx::DrawList & list) const;

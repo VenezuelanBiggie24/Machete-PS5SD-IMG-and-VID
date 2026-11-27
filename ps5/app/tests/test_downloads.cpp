@@ -153,7 +153,7 @@ int main() {
         for (const CatalogFile & f : e.files) {
             Source src;
             check(classify_url(f.url, src, error) && src.kind == "hf", "catalog URLs are HF resolve URLs");
-            check(valid_dest(f.dest, error), "catalog dests are valid");
+            check(valid_target(f.kind ? f.kind : "models", f.dest, error), "catalog dests are valid");
             check(f.bytes > 0, "catalog sizes are known");
         }
         check(std::string(e.preset).find("# name:") == 0, "presets start with their name");

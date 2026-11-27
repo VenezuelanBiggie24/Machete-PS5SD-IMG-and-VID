@@ -25,12 +25,11 @@ public:
     // Clears the active reference face.
     bool clear_reference_face(std::string & error);
 
-    // Status JSON: {"has_face": bool, "bytes": uint64, "photomaker_ready": bool}.
+    // Status JSON: {"has_face": bool, "face_ready": bool, "bytes": uint64}.
     std::string status_json() const;
 
-    // Injects PhotoMaker or Face preservation arguments into model arguments and prompt.
-    // Automatically appends the PhotoMaker trigger word 'img' if not already present.
-    void inject_face_parameters(std::vector<std::string> & args, std::string & prompt) const;
+    // Detects MIME type ("image/png", "image/jpeg", "image/webp") from header bytes.
+    static const char * detect_mime(const std::string & bytes);
 
 private:
     FaceStudio() = default;

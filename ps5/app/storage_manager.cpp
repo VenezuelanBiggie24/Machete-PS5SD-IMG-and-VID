@@ -1,14 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage_manager.hpp"
 
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <system_error>
+#include "json.hpp"
 
 namespace fs = std::filesystem;
 
 namespace ps5sd {
+
+namespace {
+
+bool is_real_usb_mount(const std::string & usb_mount) {
+    if (usb_mount.rfind("/mnt/usb", 0) != 0 || usb_mount.size() != 9 ||
+        usb_mount[8] < '0' || usb_mount[8] > '7') {
+        return false;
+    }
+    struct stat st_mnt{}, st_usb{};
+    if (::stat("/mnt", &st_mnt) != 0 || ::stat(usb_mount.c_str(), &st_usb) != 0) {
+        return false;
+    }
+    return S_ISDIR(st_usb.st_mode) && st_usb.st_dev != st_mnt.st_dev;
+}
+
+std::string resolve_internal_base() {
+    std::error_code ec;
+    if (fs::exists("/data/PS5SD", ec) && fs::is_directory("/data/PS5SD", ec)) {
+        return "/data/PS5SD";
+    }
+    return "/data/MacheteAI";
+}
+
+}  // namespace
 
 StorageManager & StorageManager::instance() {
     static StorageManager mgr;
@@ -20,13 +48,7 @@ std::string StorageManager::resolve_default_base() const {
     if (env_data && env_data[0] != '\0') {
         return env_data;
     }
-    std::error_code ec;
-    // If user already has an existing /data/PS5SD directory, use it to seamlessly reuse models
-    if (fs::exists("/data/PS5SD", ec) && fs::is_directory("/data/PS5SD", ec)) {
-        return "/data/PS5SD";
-    }
-    // Default persistent location for Machete on console storage
-    return "/data/MacheteAI";
+    return resolve_internal_base();
 }
 
 void StorageManager::init(const std::string & custom_data_dir) {
@@ -34,6 +56,24 @@ void StorageManager::init(const std::string & custom_data_dir) {
         base_dir_ = custom_data_dir;
     } else {
         base_dir_ = resolve_default_base();
+        // Honor saved USB storage selection from internal settings.json if the drive is mounted
+        const std::string internal_settings = (fs::u8path(resolve_internal_base()) / "settings.json").u8string();
+        std::ifstream in(internal_settings, std::ios::binary);
+        if (in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            const nlohmann::json j = nlohmann::json::parse(ss.str(), nullptr, false);
+            if (j.is_object() && j.value("usb_storage_enabled", false)) {
+                const std::string saved_mount = j.value("usb_mount", std::string());
+                if (is_real_usb_mount(saved_mount)) {
+                    std::error_code ec;
+                    const fs::path legacy_ps5sd = fs::u8path(saved_mount) / "PS5SD";
+                    base_dir_ = (fs::exists(legacy_ps5sd, ec) && fs::is_directory(legacy_ps5sd, ec))
+                                    ? legacy_ps5sd.u8string()
+                                    : (fs::u8path(saved_mount) / "MacheteAI").u8string();
+                }
+            }
+        }
     }
     std::string err;
     ensure_directories(err);
@@ -119,10 +159,10 @@ std::vector<std::string> StorageManager::search_model_dirs() const {
             dirs.push_back(alt);
         }
     }
-    // Also scan all connected USB drives for models
+    // Also scan genuinely mounted USB drives for models
     for (int i = 0; i < 8; ++i) {
         const std::string usb_root = "/mnt/usb" + std::to_string(i);
-        if (fs::exists(fs::u8path(usb_root), ec) && fs::is_directory(fs::u8path(usb_root), ec)) {
+        if (is_real_usb_mount(usb_root)) {
             const std::string usb_models1 = (fs::u8path(usb_root) / "MacheteAI" / "models").u8string();
             const std::string usb_models2 = (fs::u8path(usb_root) / "models").u8string();
             const std::string usb_models3 = (fs::u8path(usb_root) / "PS5SD" / "models").u8string();
@@ -152,14 +192,14 @@ std::vector<StorageDevice> StorageManager::list_devices() const {
             dev.total_bytes = static_cast<uint64_t>(st.f_blocks) * st.f_frsize;
             dev.free_bytes  = static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
         }
-        dev.has_models = fs::exists(models_dir(), ec) || fs::exists("/data/PS5SD/models", ec);
+        dev.has_models = fs::exists("/data/MacheteAI/models", ec) || fs::exists("/data/PS5SD/models", ec);
         devices.push_back(dev);
     }
 
     // USB mount points /mnt/usb0 .. /mnt/usb7
     for (int i = 0; i < 8; ++i) {
         const std::string usb_mount = "/mnt/usb" + std::to_string(i);
-        if (fs::exists(fs::u8path(usb_mount), ec) && fs::is_directory(fs::u8path(usb_mount), ec)) {
+        if (is_real_usb_mount(usb_mount)) {
             StorageDevice dev;
             dev.mount_path = usb_mount;
             dev.label      = "USB Drive " + std::to_string(i) + " (" + usb_mount + ")";
@@ -182,20 +222,23 @@ std::vector<StorageDevice> StorageManager::list_devices() const {
 
 bool StorageManager::set_active_storage(const std::string & mount_path, std::string & error) {
     std::error_code ec;
-    if (mount_path.empty()) {
-        error = "empty mount path";
-        return false;
-    }
-    if (!fs::exists(fs::u8path(mount_path), ec)) {
-        error = "path does not exist: " + mount_path;
-        return false;
-    }
     if (mount_path == "/data") {
-        base_dir_ = resolve_default_base();
-    } else {
-        base_dir_ = (fs::u8path(mount_path) / "MacheteAI").u8string();
+        if (!fs::exists("/data", ec) || !fs::is_directory("/data", ec)) {
+            error = "/data is not available";
+            return false;
+        }
+        base_dir_ = resolve_internal_base();
+        return ensure_directories(error);
     }
-    return ensure_directories(error);
+    if (is_real_usb_mount(mount_path)) {
+        const fs::path legacy_ps5sd = fs::u8path(mount_path) / "PS5SD";
+        base_dir_ = (fs::exists(legacy_ps5sd, ec) && fs::is_directory(legacy_ps5sd, ec))
+                        ? legacy_ps5sd.u8string()
+                        : (fs::u8path(mount_path) / "MacheteAI").u8string();
+        return ensure_directories(error);
+    }
+    error = "invalid or unmounted storage path: " + mount_path;
+    return false;
 }
 
 bool StorageManager::ensure_directories(std::string & error) const {

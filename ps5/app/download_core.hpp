@@ -95,9 +95,10 @@ int64_t content_range_total(const std::string & header);
 
 struct CatalogFile {
     const char * url;
-    const char * dest;   // relative to the models directory
+    const char * dest;   // relative to the models directory (or loras_dir when kind == "loras")
     uint64_t     bytes;
     uint64_t     alt_bytes;  // another size that counts as this file (the same weights elsewhere), or 0
+    const char * kind = "models";
 };
 
 struct CatalogEntry {
@@ -113,19 +114,19 @@ struct CatalogEntry {
 const std::vector<CatalogEntry> & catalog();
 const CatalogEntry *              find_catalog(const std::string & id);
 
-// True when the file is in the models directory at its size (or alt_bytes).
-bool catalog_file_present(const CatalogFile & f, const std::string & models_dir);
+// True when the file is in the models (or loras) directory at its size (or alt_bytes).
+bool catalog_file_present(const CatalogFile & f, const std::string & models_dir, const std::string & loras_dir = "");
 
 // Gives each catalog preset in presets_dir that is still byte for byte one an older PS5SD wrote
 // (catalog_data::old_presets) the entry's current text. Returns the ids it updated.
 std::vector<std::string> update_catalog_presets(const std::string & presets_dir);
 // True when every file of the entry is.
-bool catalog_files_present(const CatalogEntry & e, const std::string & models_dir);
+bool catalog_files_present(const CatalogEntry & e, const std::string & models_dir, const std::string & loras_dir = "");
 
 // GET catalog: {"entries": [{"id", "name", "description", "bytes", "installed", "featured", "good_for",
-// "files": [{"url", "dest", "bytes", "installed"}], "preset"}]}; an entry is
+// "files": [{"url", "dest", "kind", "bytes", "installed"}], "preset"}]}; an entry is
 // installed when every file is there at its size and the preset exists.
-std::string catalog_json(const std::string & models_dir, const std::string & presets_dir);
+std::string catalog_json(const std::string & models_dir, const std::string & presets_dir, const std::string & loras_dir = "");
 
 // ---- the queue -----------------------------------------------------------------
 

@@ -146,20 +146,40 @@
     if (name === 'models') enterModels(); else dlSchedule(dlDelay());
   }
 
+  var CAMERA_PHRASES = {
+    'Pan Left': 'camera panning smoothly to the left',
+    'Pan Right': 'camera panning smoothly to the right',
+    'Tilt Up': 'camera tilting smoothly upward',
+    'Tilt Down': 'camera tilting smoothly downward',
+    'Zoom In': 'smooth cinematic zoom in',
+    'Zoom Out': 'smooth cinematic zoom out',
+    'Roll CW': 'dynamic clockwise camera roll',
+    'Roll CCW': 'dynamic counter-clockwise camera roll'
+  };
+
   window.applyCameraMotion = function (action) {
     var p = $('prompt');
     if (!p) return;
-    var val = p.value;
-    var re = /\s*\[camera:\s*[^\]]+\]/gi;
-    val = val.replace(re, '');
-    if (action !== 'Clear') {
-      var tag = ' [camera: ' + action.toLowerCase() + ']';
-      val = val.trim() + tag;
-      toast('Director Camera: ' + action + ' added to prompt.');
+    var val = p.value || '';
+    val = val.replace(/\s*\[camera:\s*[^\]]+\]/gi, '');
+    for (var key in CAMERA_PHRASES) {
+      if (Object.prototype.hasOwnProperty.call(CAMERA_PHRASES, key)) {
+        var ph = CAMERA_PHRASES[key];
+        var idx = val.toLowerCase().indexOf(ph);
+        if (idx !== -1) {
+          val = val.slice(0, idx) + val.slice(idx + ph.length);
+        }
+      }
+    }
+    val = val.replace(/,\s*,+/g, ', ').replace(/^[,\s]+|[,\s]+$/g, '');
+    if (action !== 'Clear' && CAMERA_PHRASES[action]) {
+      var phrase = CAMERA_PHRASES[action];
+      val = val ? (val + ', ' + phrase) : phrase;
+      toast('Director Camera: ' + action + ' applied.');
     } else {
       toast('Director Camera direction cleared.');
     }
-    p.value = val.trim();
+    p.value = val;
     persist();
   };
 

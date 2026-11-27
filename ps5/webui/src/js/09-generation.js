@@ -39,6 +39,14 @@
     return results;
   }
 
+  function cloneParams(p) {
+    var out = {};
+    for (var key in p) {
+      if (Object.prototype.hasOwnProperty.call(p, key)) out[key] = p[key];
+    }
+    return out;
+  }
+
   function generate() {
     if (st.sw) { toast('The model is switching. Try again in a moment.'); return; }
     if (st.mdl && st.mdl.standby) { toast('No model is loaded. Pick or download one first.'); setView('models'); return; }
@@ -51,11 +59,15 @@
       return;
     }
     var variants = expandPermutations(p.prompt);
+    if (variants.length > 16) {
+      variants = variants.slice(0, 16);
+      toast('Prompt permutations capped at 16 combinations.');
+    }
     var n = runCount();
     // while something runs, the same settings wait in the server's queue
     if (st.busy) {
       for (var vi = 0; vi < variants.length; vi++) {
-        var pVar = Object.assign({}, p);
+        var pVar = cloneParams(p);
         pVar.prompt = variants[vi];
         if (!pVar.named) pVar.seed = Math.floor(Math.random() * 2147483647);
         addToQueue(pVar, n);
@@ -66,7 +78,7 @@
       p.prompt = variants[0];
       toast('Running permutation 1 of ' + variants.length + ' (' + (variants.length - 1) + ' queued)');
       for (var k = 1; k < variants.length; k++) {
-        var pQ = Object.assign({}, p);
+        var pQ = cloneParams(p);
         pQ.prompt = variants[k];
         if (!pQ.named) pQ.seed = Math.floor(Math.random() * 2147483647);
         addToQueue(pQ, n);
@@ -126,6 +138,15 @@
       body.height = p.req.h;
     } else if (p.hr.on) {
       body.hires = { enabled: true, upscaler: p.hr.up, scale: p.hr.scale, steps: p.hr.steps, denoising_strength: p.hr.den };
+    }
+    if (!p.req && typeof faceState !== 'undefined' && faceState.enabled && faceState.hasFace && faceState.dataUrl) {
+      var faceFam = typeof loadedFamily === 'function' ? loadedFamily() : '';
+      if (/^(FLUX|Qwen)/i.test(faceFam)) {
+        body.ref_images = [faceState.dataUrl];
+      } else {
+        body.init_image = faceState.dataUrl;
+        body.strength = 0.65;
+      }
     }
     // the guide image (ControlNet), at the final size of the request
     if (p.guide) {

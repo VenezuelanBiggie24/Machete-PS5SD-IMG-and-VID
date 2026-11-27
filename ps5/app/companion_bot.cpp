@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "companion_bot.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
-#include "download_core.hpp"
 #include "https_client.hpp"
 #include "json.hpp"
 
@@ -16,153 +18,123 @@ namespace ps5sd {
 
 namespace {
 
-static std::string trim_str(const std::string & s) {
-    size_t start = 0;
-    while (start < s.size() && (std::isspace(static_cast<unsigned char>(s[start])) != 0)) {
-        start++;
-    }
-    size_t end = s.size();
-    while (end > start && (std::isspace(static_cast<unsigned char>(s[end - 1])) != 0)) {
-        end--;
-    }
-    return s.substr(start, end - start);
-}
+constexpr const char * kTelegramApiBase   = "https://api.telegram.org/bot";
+constexpr size_t       kMaxTgUploadBytes  = 50ULL * 1024ULL * 1024ULL;
+constexpr size_t       kMaxTgCaptionBytes = 950;
 
-static std::string to_lower_str(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
-
-static std::string html_escape(const std::string & s) {
+std::string html_escape(const std::string & s) {
     std::string out;
     out.reserve(s.size() + 16);
-    for (char c : s) {
-        if (c == '<') {
-            out += "&lt;";
-        } else if (c == '>') {
-            out += "&gt;";
-        } else if (c == '&') {
-            out += "&amp;";
-        } else {
-            out += c;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '&':
+                out += "&amp;";
+                break;
+            case '<':
+                out += "&lt;";
+                break;
+            case '>':
+                out += "&gt;";
+                break;
+            default:
+                out.push_back(static_cast<char>(c));
+                break;
         }
     }
     return out;
 }
 
-static std::string friendly_model_label(int idx, const std::string & id) {
-    std::string name = id;
-    if (name.find("sdxl") != std::string::npos) {
-        name = "SDXL Base";
-    } else if (name.find("flux") != std::string::npos) {
-        name = "FLUX Klein";
-    } else if (name.find("photon") != std::string::npos) {
-        name = "Photon v1";
-    } else if (name.find("wan") != std::string::npos) {
-        name = "Wan Video";
-    } else if (name.find("ltx") != std::string::npos) {
-        name = "LTX Video";
-    } else if (name.size() > 14) {
-        name = name.substr(0, 14);
+std::string truncate_utf8(const std::string & s, size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return s;
     }
-    return std::to_string(idx) + ". " + name;
+    size_t i = max_bytes;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0u) == 0x80u) {
+        --i;
+    }
+    return s.substr(0, i);
 }
 
-static bool parse_resolution(const std::string & text, int & w, int & h) {
-    for (size_t i = 1; i < text.size(); ++i) {
-        if (text[i] == 'x' || text[i] == 'X') {
-            size_t w_end = i;
-            while (w_end > 0 && (text[w_end - 1] == ' ' || text[w_end - 1] == '\t')) {
-                w_end--;
-            }
-            if (w_end == 0 || (std::isdigit(static_cast<unsigned char>(text[w_end - 1])) == 0)) {
-                continue;
-            }
-            size_t w_start = w_end - 1;
-            while (w_start > 0 && (std::isdigit(static_cast<unsigned char>(text[w_start - 1])) != 0)) {
-                w_start--;
-            }
-            size_t h_start = i + 1;
-            while (h_start < text.size() && (text[h_start] == ' ' || text[h_start] == '\t')) {
-                h_start++;
-            }
-            if (h_start >= text.size() || (std::isdigit(static_cast<unsigned char>(text[h_start])) == 0)) {
-                continue;
-            }
-            size_t h_end = h_start;
-            while (h_end < text.size() && (std::isdigit(static_cast<unsigned char>(text[h_end])) != 0)) {
-                h_end++;
-            }
-            int tw = std::atoi(text.substr(w_start, w_end - w_start).c_str());
-            int th = std::atoi(text.substr(h_start, h_end - h_start).c_str());
-            if (tw >= 64 && tw <= 2048 && th >= 64 && th <= 2048) {
-                w = tw;
-                h = th;
-                return true;
-            }
-        }
+std::string trim_ws(const std::string & s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+        ++a;
     }
-    return false;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+        --b;
+    }
+    return s.substr(a, b - a);
 }
 
-static bool parse_steps(const std::string & text, int & steps) {
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (std::isdigit(static_cast<unsigned char>(text[i])) != 0) {
-            size_t end = i;
-            while (end < text.size() && (std::isdigit(static_cast<unsigned char>(text[end])) != 0)) {
-                end++;
-            }
-            int s = std::atoi(text.substr(i, end - i).c_str());
-            if (s >= 1 && s <= 150) {
-                steps = s;
-                return true;
-            }
-            i = end;
-        }
+std::string ascii_lower(std::string s) {
+    for (char & c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    return false;
+    return s;
 }
 
-static bool parse_cfg(const std::string & text, float & cfg) {
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (std::isdigit(static_cast<unsigned char>(text[i])) != 0) {
-            size_t end = i;
-            bool has_dot = false;
-            while (end < text.size() && ((std::isdigit(static_cast<unsigned char>(text[end])) != 0) || (text[end] == '.' && !has_dot))) {
-                if (text[end] == '.') {
-                    has_dot = true;
-                }
-                end++;
-            }
-            float c = static_cast<float>(std::atof(text.substr(i, end - i).c_str()));
-            if (c >= 0.5f && c <= 30.0f) {
-                cfg = c;
-                return true;
-            }
-            i = end;
+bool is_all_digits(const std::string & s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) {
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
-static bool parse_frames(const std::string & text, int & frames) {
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (std::isdigit(static_cast<unsigned char>(text[i])) != 0) {
-            size_t end = i;
-            while (end < text.size() && (std::isdigit(static_cast<unsigned char>(text[end])) != 0)) {
-                end++;
-            }
-            int f = std::atoi(text.substr(i, end - i).c_str());
-            if (f >= 5 && f <= 161) {
-                frames = f;
-                return true;
-            }
-            i = end;
-        }
+// Extracts "/cmd" (lowercased, with @BotName stripped) and the remaining trimmed argument.
+std::pair<std::string, std::string> parse_command(const std::string & raw) {
+    const std::string t = trim_ws(raw);
+    if (t.empty() || t[0] != '/') {
+        return { "", t };
     }
-    return false;
+    size_t end_tok = 0;
+    while (end_tok < t.size() && !std::isspace(static_cast<unsigned char>(t[end_tok]))) {
+        ++end_tok;
+    }
+    std::string tok = t.substr(0, end_tok);
+    const size_t at = tok.find('@');
+    if (at != std::string::npos) {
+        tok = tok.substr(0, at);
+    }
+    const std::string arg = end_tok < t.size() ? trim_ws(t.substr(end_tok)) : "";
+    return { ascii_lower(tok), arg };
+}
+
+bool ends_with_ci(const std::string & s, const std::string & suffix) {
+    if (s.size() < suffix.size()) {
+        return false;
+    }
+    return ascii_lower(s.substr(s.size() - suffix.size())) == suffix;
+}
+
+std::string basename_only(const std::string & path) {
+    const size_t pos = path.find_last_of('/');
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+bool file_readable(const std::string & path, size_t * size_out = nullptr) {
+    struct stat st = {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (size_out) {
+        *size_out = static_cast<size_t>(st.st_size);
+    }
+    return true;
+}
+
+bool sleep_interruptible(const std::atomic<bool> & running, int total_ms) {
+    int elapsed = 0;
+    while (running && elapsed < total_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        elapsed += 200;
+    }
+    return running.load();
 }
 
 }  // namespace
@@ -172,618 +144,1000 @@ CompanionBot & CompanionBot::instance() {
     return bot;
 }
 
+bool CompanionBot::is_healthy() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return running_.load() && healthy_;
+}
+
+std::string CompanionBot::last_error() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_error_;
+}
+
 void CompanionBot::start(const std::string & token, const std::string & allowed_chat_id,
                          GenerateCallback gen_fn, StatusCallback status_fn,
                          ModelsCallback models_fn, SwitchCallback switch_fn,
-                         ModelIdsCallback ids_fn) {
-    if (running_) {
-        stop();
-    }
-    token_           = token;
-    allowed_chat_id_ = allowed_chat_id;
-    gen_fn_          = std::move(gen_fn);
-    status_fn_       = std::move(status_fn);
-    models_fn_       = std::move(models_fn);
-    switch_fn_       = std::move(switch_fn);
-    ids_fn_          = std::move(ids_fn);
-    state_           = BotState::IDLE;
-
-    if (token_.empty()) {
+                         ModelIdsCallback ids_fn, TurboCallback turbo_fn,
+                         GalleryCallback gallery_fn, CancelCallback cancel_fn) {
+    stop();
+    if (token.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        token_.clear();
+        allowed_chat_id_ = allowed_chat_id;
+        healthy_         = false;
+        last_error_      = "Telegram bot token is empty.";
         return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        token_           = token;
+        allowed_chat_id_ = allowed_chat_id;
+        gen_fn_          = std::move(gen_fn);
+        status_fn_       = std::move(status_fn);
+        models_fn_       = std::move(models_fn);
+        switch_fn_       = std::move(switch_fn);
+        ids_fn_          = std::move(ids_fn);
+        turbo_fn_        = std::move(turbo_fn);
+        gallery_fn_      = std::move(gallery_fn);
+        cancel_fn_       = std::move(cancel_fn);
+        state_           = BotState::IDLE;
+        active_job_id_.clear();
+        healthy_         = false;
+        last_error_.clear();
+        last_update_id_  = 0;
     }
 
     running_ = true;
     worker_  = std::thread(&CompanionBot::poll_loop, this);
-    std::printf("ps5sd: Telegram companion bot worker started\n");
+    std::fprintf(stderr, "[telegram] companion bot started (chat_id=%s)\n",
+                 allowed_chat_id.empty() ? "auto-pair" : allowed_chat_id.c_str());
 }
 
 void CompanionBot::stop() {
-    if (running_) {
-        running_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        std::printf("ps5sd: Telegram companion bot worker stopped\n");
+    CancelCallback cancel_copy;
+    std::string    job_copy;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cancel_copy = cancel_fn_;
+        job_copy    = active_job_id_;
+    }
+
+    const bool was_running = running_.exchange(false);
+    if (was_running && cancel_copy && generating_.load()) {
+        cancel_copy(job_copy);
+    }
+
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    if (gen_worker_.joinable()) {
+        gen_worker_.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        healthy_ = false;
+        active_job_id_.clear();
     }
 }
 
-std::string CompanionBot::build_menu_markup() const {
-    nlohmann::json reply_markup;
+std::string CompanionBot::build_menu_markup(BotState st) const {
     nlohmann::json keyboard = nlohmann::json::array();
 
-    if (state_ == BotState::AWAITING_PROMPT_IMG || state_ == BotState::AWAITING_PROMPT_VID) {
-        keyboard.push_back(nlohmann::json::array({ "Cancelar" }));
-    } else if (state_ == BotState::AWAITING_MODEL) {
-        std::vector<std::string> ids;
-        if (ids_fn_) {
-            ids = ids_fn_();
+    if (st == BotState::AWAITING_PROMPT_IMG || st == BotState::AWAITING_PROMPT_VID) {
+        keyboard.push_back({ "Cancel" });
+    } else if (st == BotState::SETTINGS_MENU) {
+        keyboard.push_back({ "Steps", "CFG" });
+        keyboard.push_back({ "Size", "Frames" });
+        keyboard.push_back({ "Back" });
+    } else if (st == BotState::AWAITING_STEPS) {
+        keyboard.push_back({ "4", "8", "12", "20", "30" });
+        keyboard.push_back({ "Back" });
+    } else if (st == BotState::AWAITING_CFG) {
+        keyboard.push_back({ "1.0", "3.5", "5.0", "7.0" });
+        keyboard.push_back({ "Back" });
+    } else if (st == BotState::AWAITING_SIZE) {
+        keyboard.push_back({ "512x512", "768x768", "1024x1024" });
+        keyboard.push_back({ "1024x576", "768x1024", "Back" });
+    } else if (st == BotState::AWAITING_FRAMES) {
+        keyboard.push_back({ "17", "25", "33", "49" });
+        keyboard.push_back({ "Back" });
+    } else if (st == BotState::AWAITING_MODEL) {
+        ModelIdsCallback ids_copy;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ids_copy = ids_fn_;
         }
-        if (!ids.empty()) {
-            for (size_t i = 0; i < ids.size(); i += 2) {
-                nlohmann::json row = nlohmann::json::array();
-                row.push_back(friendly_model_label(static_cast<int>(i + 1), ids[i]));
-                if (i + 1 < ids.size()) {
-                    row.push_back(friendly_model_label(static_cast<int>(i + 2), ids[i + 1]));
-                }
+        std::vector<std::string> ids = ids_copy ? ids_copy() : std::vector<std::string>{};
+        std::vector<std::string> row;
+        for (size_t i = 0; i < ids.size() && i < 12; ++i) {
+            row.push_back(std::to_string(i + 1) + ". " + ids[i]);
+            if (row.size() == 2) {
                 keyboard.push_back(row);
+                row.clear();
             }
         }
-        keyboard.push_back(nlohmann::json::array({ "Volver al Menu" }));
-    } else if (state_ == BotState::SETTINGS_MENU) {
-        keyboard.push_back(nlohmann::json::array({ "Resolucion", "Pasos (Steps)" }));
-        keyboard.push_back(nlohmann::json::array({ "Escala CFG", "Fotogramas Video" }));
-        keyboard.push_back(nlohmann::json::array({ "Volver al Menu" }));
-    } else if (state_ == BotState::AWAITING_STEPS) {
-        keyboard.push_back(nlohmann::json::array({ "4 pasos (Turbo Video/SDXL)", "8 pasos (Lightning)" }));
-        keyboard.push_back(nlohmann::json::array({ "10 pasos (Rapido)", "20 pasos (Normal)" }));
-        keyboard.push_back(nlohmann::json::array({ "30 pasos (Detallado)", "50 pasos (Ultra)" }));
-        keyboard.push_back(nlohmann::json::array({ "Cancelar" }));
-    } else if (state_ == BotState::AWAITING_CFG) {
-        keyboard.push_back(nlohmann::json::array({ "1.0 (Flux)", "3.5 (Suave)" }));
-        keyboard.push_back(nlohmann::json::array({ "7.0 (Recomendado)", "12.0 (Fuerte)" }));
-        keyboard.push_back(nlohmann::json::array({ "Cancelar" }));
-    } else if (state_ == BotState::AWAITING_SIZE) {
-        keyboard.push_back(nlohmann::json::array({ "1024x1024 (Cuadrada)", "768x1024 (Retrato)" }));
-        keyboard.push_back(nlohmann::json::array({ "1280x720 (Paisaje)", "832x480 (Video)" }));
-        keyboard.push_back(nlohmann::json::array({ "512x512 (Rapida)", "Cancelar" }));
-    } else if (state_ == BotState::AWAITING_FRAMES) {
-        keyboard.push_back(nlohmann::json::array({ "17 cuadros (~1s)", "33 cuadros (~2s)" }));
-        keyboard.push_back(nlohmann::json::array({ "49 cuadros (~3s)", "81 cuadros (~5s)" }));
-        keyboard.push_back(nlohmann::json::array({ "Cancelar" }));
+        if (!row.empty()) {
+            keyboard.push_back(row);
+        }
+        keyboard.push_back({ "Back" });
     } else {
-        // Main menu
-        keyboard.push_back(nlohmann::json::array({ "Crear Imagen", "Crear Video" }));
-        keyboard.push_back(nlohmann::json::array({ "Modo Rapido (Turbo)", "Modelos" }));
-        keyboard.push_back(nlohmann::json::array({ "Ajustes", "Estado Consola" }));
-        keyboard.push_back(nlohmann::json::array({ "Ayuda" }));
+        keyboard.push_back({ "Generate Image", "Generate Video" });
+        keyboard.push_back({ "Turbo Preset", "Last Output" });
+        keyboard.push_back({ "PS5 Status", "Switch Model" });
+        keyboard.push_back({ "Settings", "Cancel Job" });
     }
 
-    reply_markup["keyboard"]          = keyboard;
-    reply_markup["resize_keyboard"]   = true;
-    reply_markup["one_time_keyboard"] = false;
-    return reply_markup.dump();
+    nlohmann::json markup = {
+        { "keyboard", keyboard },
+        { "resize_keyboard", true },
+        { "is_persistent", true }
+    };
+    return markup.dump();
 }
 
 bool CompanionBot::send_message(const std::string & chat_id, const std::string & text, bool with_menu) {
-    if (token_.empty() || chat_id.empty()) {
+    std::string token;
+    BotState    st;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        token = token_;
+        st    = state_;
+    }
+    if (token.empty() || chat_id.empty()) {
         return false;
     }
 
-    nlohmann::json payload;
-    payload["chat_id"]    = chat_id;
-    payload["text"]       = text;
-    payload["parse_mode"] = "HTML";
+    std::string tls_err;
+    if (!https_init(tls_err)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        healthy_    = false;
+        last_error_ = tls_err;
+        return false;
+    }
 
+    nlohmann::json body = {
+        { "chat_id", chat_id },
+        { "text", text },
+        { "parse_mode", "HTML" }
+    };
     if (with_menu) {
-        payload["reply_markup"] = nlohmann::json::parse(build_menu_markup(), nullptr, false);
+        body["reply_markup"] = nlohmann::json::parse(build_menu_markup(st), nullptr, false);
     }
 
     HttpClient  client;
-    client.set_timeout(20);
-    std::string url = "https://api.telegram.org/bot" + token_ + "/sendMessage";
-    std::string resp, error;
+    client.set_timeout(15);
+    std::string resp_text;
     int         status = 0;
-    bool ok = http_post_bytes(client, url, "application/json", payload.dump(), resp, status, error);
-    if (!ok || status != 200) {
-        std::printf("ps5sd: companion_bot: sendMessage failed (status %d): %s\n", status, error.c_str());
+    std::string err;
+    const std::string url = std::string(kTelegramApiBase) + token + "/sendMessage";
+    if (!http_post_bytes(client, url, "application/json", body.dump(), resp_text, status, err)) {
+        std::fprintf(stderr, "[telegram] sendMessage failed: %s\n", err.c_str());
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        std::fprintf(stderr, "[telegram] sendMessage HTTP %d: %s\n", status, resp_text.c_str());
         return false;
     }
     return true;
 }
 
-bool CompanionBot::send_photo(const std::string & chat_id, const std::string & photo_path, const std::string & caption) {
-    if (token_.empty() || chat_id.empty() || photo_path.empty()) {
-        return false;
+bool CompanionBot::send_media(const std::string & chat_id, const std::string & media_path,
+                              const std::string & caption, std::string * error_out) {
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        token = token_;
     }
-
-    std::ifstream file(photo_path, std::ios::binary);
-    if (!file.is_open()) {
-        std::printf("ps5sd: companion_bot: could not open %s for upload\n", photo_path.c_str());
-        send_message(chat_id, "<b>Generacion completada:</b> Guardado en la consola en:\n<code>" + html_escape(photo_path) + "</code>");
-        return false;
-    }
-
-    std::vector<char> file_data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    file.close();
-
-    if (file_data.empty()) {
-        send_message(chat_id, "<b>Generacion completada:</b> Guardado en la consola en:\n<code>" + html_escape(photo_path) + "</code>");
-        return false;
-    }
-
-    const bool is_video = (photo_path.size() >= 5 && photo_path.substr(photo_path.size() - 5) == ".webm") ||
-                          (photo_path.size() >= 4 && photo_path.substr(photo_path.size() - 4) == ".mp4");
-
-    const std::string boundary = "----MacheteBotBoundary" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::string body;
-
-    body += "--" + boundary + "\r\n";
-    body += "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
-    body += chat_id + "\r\n";
-
-    if (!caption.empty()) {
-        std::string safe_caption = "Machete AI Studio (PS5)\nPrompt: " + caption;
-        if (safe_caption.size() > 900) {
-            safe_caption = safe_caption.substr(0, 900) + "...";
+    if (token.empty() || chat_id.empty()) {
+        if (error_out) {
+            *error_out = "Telegram bot token or chat ID is missing.";
         }
-        body += "--" + boundary + "\r\n";
-        body += "Content-Disposition: form-data; name=\"caption\"\r\n\r\n";
-        body += safe_caption + "\r\n";
+        return false;
     }
 
-    std::string filename = photo_path;
-    const size_t slash = filename.find_last_of("/\\");
-    if (slash != std::string::npos) {
-        filename = filename.substr(slash + 1);
+    size_t file_size = 0;
+    if (!file_readable(media_path, &file_size)) {
+        if (error_out) {
+            *error_out = "Output file does not exist: " + media_path;
+        }
+        return false;
+    }
+    if (file_size == 0) {
+        if (error_out) {
+            *error_out = "Output file is empty.";
+        }
+        return false;
+    }
+    if (file_size > kMaxTgUploadBytes) {
+        if (error_out) {
+            *error_out = "File exceeds Telegram 50 MB upload limit.";
+        }
+        return false;
     }
 
-    const std::string field_name = is_video ? "document" : "photo";
-    const std::string mime_type  = is_video ? "video/webm" : "image/png";
+    std::string tls_err;
+    if (!https_init(tls_err)) {
+        if (error_out) {
+            *error_out = tls_err;
+        }
+        return false;
+    }
 
-    body += "--" + boundary + "\r\n";
-    body += "Content-Disposition: form-data; name=\"" + field_name + "\"; filename=\"" + filename + "\"\r\n";
-    body += "Content-Type: " + mime_type + "\r\n\r\n";
-    body.append(file_data.data(), file_data.size());
-    body += "\r\n--" + boundary + "--\r\n";
+    std::ifstream in(media_path, std::ios::binary);
+    if (!in) {
+        if (error_out) {
+            *error_out = "Could not open file for reading.";
+        }
+        return false;
+    }
+    std::string file_bytes(file_size, '\0');
+    in.read(&file_bytes[0], static_cast<std::streamsize>(file_size));
+    if (!in) {
+        if (error_out) {
+            *error_out = "Failed while reading file bytes.";
+        }
+        return false;
+    }
 
-    const std::string endpoint = is_video ? "/sendDocument" : "/sendPhoto";
-    const std::string url      = "https://api.telegram.org/bot" + token_ + endpoint;
+    std::string endpoint  = "sendDocument";
+    std::string field     = "document";
+    std::string mime      = "application/octet-stream";
+
+    if (ends_with_ci(media_path, ".png")) {
+        endpoint = "sendPhoto";
+        field    = "photo";
+        mime     = "image/png";
+    } else if (ends_with_ci(media_path, ".jpg") || ends_with_ci(media_path, ".jpeg")) {
+        endpoint = "sendPhoto";
+        field    = "photo";
+        mime     = "image/jpeg";
+    } else if (ends_with_ci(media_path, ".mp4")) {
+        endpoint = "sendVideo";
+        field    = "video";
+        mime     = "video/mp4";
+    } else if (ends_with_ci(media_path, ".webm")) {
+        endpoint = "sendVideo";
+        field    = "video";
+        mime     = "video/webm";
+    } else if (ends_with_ci(media_path, ".webp")) {
+        endpoint = "sendAnimation";
+        field    = "animation";
+        mime     = "image/webp";
+    } else if (ends_with_ci(media_path, ".gif")) {
+        endpoint = "sendAnimation";
+        field    = "animation";
+        mime     = "image/gif";
+    }
+
+    const std::string boundary = "----PS5SDTelegramBoundary8f3a1c9d4e2b";
+    const std::string fname    = basename_only(media_path);
+    const std::string safe_cap = truncate_utf8(caption, kMaxTgCaptionBytes);
+
+    std::string payload;
+    payload.reserve(file_size + 1024);
+
+    auto add_field = [&](const std::string & name, const std::string & val) {
+        payload += "--" + boundary + "\r\n";
+        payload += "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n";
+        payload += val + "\r\n";
+    };
+
+    add_field("chat_id", chat_id);
+    if (!safe_cap.empty()) {
+        add_field("caption", safe_cap);
+    }
+
+    payload += "--" + boundary + "\r\n";
+    payload += "Content-Disposition: form-data; name=\"" + field + "\"; filename=\"" + fname + "\"\r\n";
+    payload += "Content-Type: " + mime + "\r\n\r\n";
+    payload.append(file_bytes);
+    payload += "\r\n--" + boundary + "--\r\n";
 
     HttpClient client;
     client.set_timeout(120);
-    std::string resp, error;
+    std::string resp_text;
     int         status = 0;
-    bool ok = http_post_bytes(client, url, "multipart/form-data; boundary=" + boundary, body, resp, status, error);
-    if (!ok || status != 200) {
-        std::printf("ps5sd: companion_bot: photo upload failed (status %d): %s\n", status, error.c_str());
-        send_message(chat_id, "<b>Generacion completada:</b> Guardado en consola:\n<code>" + html_escape(photo_path) +
-                              "</code>\n<i>(No se pudo subir a Telegram: " + html_escape(error.empty() ? std::to_string(status) : error) + ")</i>");
+    std::string err;
+    const std::string url          = std::string(kTelegramApiBase) + token + "/" + endpoint;
+    const std::string content_type = "multipart/form-data; boundary=" + boundary;
+
+    if (!http_post_bytes(client, url, content_type, payload, resp_text, status, err)) {
+        if (error_out) {
+            *error_out = err.empty() ? "Network error during Telegram upload." : err;
+        }
         return false;
     }
+
+    const nlohmann::json j = nlohmann::json::parse(resp_text, nullptr, false);
+    if (status < 200 || status >= 300 || !j.is_object() || !j.value("ok", false)) {
+        std::string desc = j.is_object() ? j.value("description", "") : "";
+        if (desc.empty()) {
+            desc = "Telegram HTTP " + std::to_string(status);
+        }
+        if (error_out) {
+            *error_out = desc;
+        }
+        std::fprintf(stderr, "[telegram] %s error: %s\n", endpoint.c_str(), desc.c_str());
+        return false;
+    }
+
     return true;
 }
 
-bool CompanionBot::send_to_paired(const std::string & photo_path, const std::string & caption) {
-    if (!running_ || token_.empty() || allowed_chat_id_.empty()) {
+bool CompanionBot::send_to_paired(const std::string & media_path, const std::string & caption,
+                                  std::string * error_out) {
+    std::string chat_id;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        chat_id = allowed_chat_id_;
+        token   = token_;
+    }
+    if (token.empty()) {
+        if (error_out) {
+            *error_out = "Telegram bot token is not configured.";
+        }
         return false;
     }
-    return send_photo(allowed_chat_id_, photo_path, caption);
+    if (chat_id.empty()) {
+        if (error_out) {
+            *error_out = "No paired Telegram chat ID. Send /start to your bot in Telegram first.";
+        }
+        return false;
+    }
+    return send_media(chat_id, media_path, caption, error_out);
 }
 
 void CompanionBot::poll_loop() {
+    bool       first_poll = true;
     HttpClient client;
-    client.set_timeout(20);
 
     while (running_) {
-        std::string url = "https://api.telegram.org/bot" + token_ +
-                          "/getUpdates?timeout=5&offset=" + std::to_string(last_update_id_ + 1);
-        std::string resp, error;
-        int         status = 0;
-
-        if (http_get_text(client, url, [](const Url &) { return HttpHeaders{}; }, 256u << 10, resp, status, error) &&
-            status == 200 && !resp.empty()) {
-            try {
-                auto j = nlohmann::json::parse(resp, nullptr, false);
-                if (j.is_object() && j.value("ok", false) && j.contains("result") && j["result"].is_array()) {
-                    for (const auto & update : j["result"]) {
-                        const int64_t update_id = update.value("update_id", 0LL);
-                        if (update_id > last_update_id_) {
-                            last_update_id_ = update_id;
-                        }
-
-                        if (!update.contains("message")) {
-                            continue;
-                        }
-                        const auto & msg = update["message"];
-                        const std::string chat_id = std::to_string(msg["chat"].value("id", 0LL));
-                        std::string raw_text      = msg.value("text", "");
-                        std::string text          = trim_str(raw_text);
-
-                        if (text.empty()) {
-                            continue;
-                        }
-
-                        std::string lower = to_lower_str(text);
-
-                        // Enforce single-owner chat authorization if configured
-                        if (!allowed_chat_id_.empty() && chat_id != allowed_chat_id_) {
-                            send_message(chat_id, "<b>No autorizado.</b> Este bot acompanante esta emparejado con la consola de su dueno.", false);
-                            continue;
-                        }
-
-                        // Universal cancel
-                        if (lower == "cancelar" || lower == "cancel" || lower == "/cancel" || lower == "volver al menu") {
-                            state_ = BotState::IDLE;
-                            send_message(chat_id, "<b>Operacion cancelada.</b> Has vuelto al menu principal.");
-                            continue;
-                        }
-
-                        // Start / Help / Info
-                        if (lower == "/start" || lower == "/help" || lower == "ayuda" || lower == "help") {
-                            state_ = BotState::IDLE;
-                            send_message(chat_id,
-                                         "<b>Machete AI Studio • PS5 Companion</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "¡Bienvenido a tu estudio de Inteligencia Artificial para PlayStation 5!\n"
-                                         "Genera imagenes y videos con la GPU de tu consola directamente desde tu celular.\n\n"
-                                         "<b>Funciones Principales:</b>\n"
-                                         "• Toca <b>Crear Imagen</b> y escribe lo que imaginas.\n"
-                                         "• Toca <b>Crear Video</b> para animaciones con modelos Wan.\n"
-                                         "• Toca <b>Modelos</b> para cambiar facilmente entre modelos instalados.\n"
-                                         "• Toca <b>Ajustes</b> para cambiar resolucion o pasos.\n"
-                                         "• Toca <b>Estado Consola</b> para ver temperatura y ventilador.\n\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "Toca una opcion abajo para comenzar:");
-                            continue;
-                        }
-
-                        // Hardware status
-                        if (lower == "/status" || lower == "estado consola" || lower == "status" || lower == "estado") {
-                            std::string st = status_fn_ ? status_fn_() : "<b>Estado:</b> En linea";
-                            send_message(chat_id, st);
-                            continue;
-                        }
-
-                        // Model listing and switching
-                        if (lower == "/models" || lower == "modelos" || lower == "models") {
-                            state_ = BotState::AWAITING_MODEL;
-                            std::string m = models_fn_ ? models_fn_() : "No se encontraron modelos instalados.";
-                            send_message(chat_id, m);
-                            continue;
-                        }
-
-                        if (state_ == BotState::AWAITING_MODEL) {
-                            state_ = BotState::IDLE;
-                            send_message(chat_id, "<b>Cambiando modelo...</b>\nPor favor espera mientras la PS5 carga los pesos en la memoria.");
-                            if (switch_fn_) {
-                                std::string err;
-                                if (switch_fn_(text, err)) {
-                                    send_message(chat_id, "<b>¡Modelo cambiado con exito!</b>\nModelo activo: <code>" + html_escape(err.empty() ? text : err) + "</code>");
-                                } else {
-                                    send_message(chat_id, "<b>No se pudo cambiar el modelo:</b> " + html_escape(err));
-                                }
-                            }
-                            continue;
-                        }
-
-                        if (text.rfind("/model", 0) == 0) {
-                            std::string id = trim_str(text.substr(6));
-                            if (id.empty()) {
-                                state_ = BotState::AWAITING_MODEL;
-                                std::string m = models_fn_ ? models_fn_() : "No se encontraron modelos.";
-                                send_message(chat_id, m);
-                                continue;
-                            }
-                            send_message(chat_id, "<b>Cambiando modelo...</b>\nPor favor espera mientras la PS5 carga los pesos en la memoria.");
-                            if (switch_fn_) {
-                                std::string err;
-                                if (switch_fn_(id, err)) {
-                                    send_message(chat_id, "<b>¡Modelo cambiado con exito!</b>\nModelo activo: <code>" + html_escape(err.empty() ? id : err) + "</code>");
-                                } else {
-                                    send_message(chat_id, "<b>No se pudo cambiar el modelo:</b> " + html_escape(err));
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Settings menu
-                        if (lower == "/params" || lower == "ajustes" || lower == "parametros" || lower == "parameters") {
-                            state_ = BotState::SETTINGS_MENU;
-                            send_message(chat_id,
-                                         "<b>Ajustes y Parametros de Generacion</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "• <b>Resolucion:</b> <code>" + std::to_string(params_.width) + "x" + std::to_string(params_.height) + "</code>\n"
-                                         "• <b>Pasos de muestreo (Steps):</b> <code>" + std::to_string(params_.steps) + "</code>\n"
-                                         "• <b>Escala de guia (CFG):</b> <code>" + std::to_string(params_.cfg) + "</code>\n"
-                                         "• <b>Fotogramas de video:</b> <code>" + std::to_string(params_.frames) + "</code>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "Toca el ajuste que deseas modificar:");
-                            continue;
-                        }
-
-                        // Steps setting
-                        if (lower == "pasos (steps)" || lower == "pasos" || lower == "steps" || lower == "set steps") {
-                            state_ = BotState::AWAITING_STEPS;
-                            send_message(chat_id, "<b>Selecciona los pasos de muestreo (Steps):</b>\n<i>Mas pasos = mayor nitidez y detalle, pero toma mas tiempo.</i>\n\nToca una opcion abajo o escribe un numero (1 a 150):");
-                            continue;
-                        }
-                        if (text.rfind("/steps", 0) == 0) {
-                            std::string val = trim_str(text.substr(6));
-                            if (val.empty()) {
-                                state_ = BotState::AWAITING_STEPS;
-                                send_message(chat_id, "<b>Selecciona los pasos de muestreo (Steps):</b>\n<i>Mas pasos = mayor nitidez y detalle.</i>\n\nToca una opcion abajo o escribe un numero (1 a 150):");
-                                continue;
-                            }
-                            int s = 0;
-                            if (parse_steps(val, s)) {
-                                params_.steps = s;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Pasos de muestreo actualizados a:</b> <code>" + std::to_string(s) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Valor invalido.</b> Por favor especifica un numero entre 1 y 150.");
-                            }
-                            continue;
-                        }
-                        if (state_ == BotState::AWAITING_STEPS) {
-                            int s = 0;
-                            if (parse_steps(text, s)) {
-                                params_.steps = s;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Pasos de muestreo actualizados a:</b> <code>" + std::to_string(s) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Valor invalido.</b> Por favor toca una opcion o escribe un numero entre 1 y 150.");
-                            }
-                            continue;
-                        }
-
-                        // CFG setting
-                        if (lower == "escala cfg" || lower == "cfg" || lower == "set cfg") {
-                            state_ = BotState::AWAITING_CFG;
-                            send_message(chat_id, "<b>Selecciona la escala de guia (CFG):</b>\n<i>Controla que tan estrictamente la imagen sigue el texto.</i>\n\nToca una opcion abajo o escribe un valor (0.5 a 30.0):");
-                            continue;
-                        }
-                        if (text.rfind("/cfg", 0) == 0) {
-                            std::string val = trim_str(text.substr(4));
-                            if (val.empty()) {
-                                state_ = BotState::AWAITING_CFG;
-                                send_message(chat_id, "<b>Selecciona la escala de guia (CFG):</b>\n<i>Controla que tan estrictamente la imagen sigue el texto.</i>\n\nToca una opcion abajo o escribe un valor (0.5 a 30.0):");
-                                continue;
-                            }
-                            float c = 0.0f;
-                            if (parse_cfg(val, c)) {
-                                params_.cfg = c;
-                                state_ = BotState::IDLE;
-                                char buf[32];
-                                std::snprintf(buf, sizeof(buf), "%.1f", c);
-                                send_message(chat_id, "<b>Escala CFG actualizada a:</b> <code>" + std::string(buf) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Valor invalido.</b> Por favor especifica un numero entre 0.5 y 30.0.");
-                            }
-                            continue;
-                        }
-                        if (state_ == BotState::AWAITING_CFG) {
-                            float c = 0.0f;
-                            if (parse_cfg(text, c)) {
-                                params_.cfg = c;
-                                state_ = BotState::IDLE;
-                                char buf[32];
-                                std::snprintf(buf, sizeof(buf), "%.1f", c);
-                                send_message(chat_id, "<b>Escala CFG actualizada a:</b> <code>" + std::string(buf) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Valor invalido.</b> Por favor toca una opcion o escribe un valor entre 0.5 y 30.0.");
-                            }
-                            continue;
-                        }
-
-                        // Size / Resolution setting
-                        if (lower == "resolucion" || lower == "size" || lower == "set resolution" || lower == "set size") {
-                            state_ = BotState::AWAITING_SIZE;
-                            send_message(chat_id, "<b>Selecciona la resolucion deseada:</b>\nToca una de las opciones abajo o escribe <ancho>x<alto> (ej: <code>1024x1024</code> o <code>1280x720</code>):");
-                            continue;
-                        }
-                        if (text.rfind("/size", 0) == 0) {
-                            std::string val = trim_str(text.substr(5));
-                            if (val.empty()) {
-                                state_ = BotState::AWAITING_SIZE;
-                                send_message(chat_id, "<b>Selecciona la resolucion deseada:</b>\nToca una de las opciones abajo o escribe <ancho>x<alto> (ej: <code>1024x1024</code> o <code>1280x720</code>):");
-                                continue;
-                            }
-                            int w = 0, h = 0;
-                            if (parse_resolution(val, w, h)) {
-                                params_.width  = w;
-                                params_.height = h;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Resolucion configurada a:</b> <code>" + std::to_string(w) + "x" + std::to_string(h) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Formato invalido.</b> Usa <ancho>x<alto> (ej: <code>1024x1024</code> o <code>1280x720</code>).");
-                            }
-                            continue;
-                        }
-                        if (state_ == BotState::AWAITING_SIZE) {
-                            int w = 0, h = 0;
-                            if (parse_resolution(text, w, h)) {
-                                params_.width  = w;
-                                params_.height = h;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Resolucion configurada a:</b> <code>" + std::to_string(w) + "x" + std::to_string(h) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Resolucion no valida.</b> Selecciona una de las opciones abajo o escribe <ancho>x<alto> (ej: <code>1024x1024</code> o <code>1280x720</code>). O toca <b>Cancelar</b>.");
-                            }
-                            continue;
-                        }
-
-                        // Video frames setting
-                        if (lower == "fotogramas video" || lower == "frames" || lower == "set video frames") {
-                            state_ = BotState::AWAITING_FRAMES;
-                            send_message(chat_id, "<b>Selecciona la duracion del video (fotogramas):</b>\n\nToca una opcion abajo o escribe un numero (5 a 161):");
-                            continue;
-                        }
-                        if (text.rfind("/frames", 0) == 0) {
-                            std::string val = trim_str(text.substr(7));
-                            if (val.empty()) {
-                                state_ = BotState::AWAITING_FRAMES;
-                                send_message(chat_id, "<b>Selecciona la duracion del video (fotogramas):</b>\n\nToca una opcion abajo o escribe un numero (5 a 161):");
-                                continue;
-                            }
-                            int f = 0;
-                            if (parse_frames(val, f)) {
-                                params_.frames = f;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Fotogramas de video configurados a:</b> <code>" + std::to_string(f) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Cantidad invalida.</b> Debe estar entre 5 y 161.");
-                            }
-                            continue;
-                        }
-                        if (state_ == BotState::AWAITING_FRAMES) {
-                            int f = 0;
-                            if (parse_frames(text, f)) {
-                                params_.frames = f;
-                                state_ = BotState::IDLE;
-                                send_message(chat_id, "<b>Fotogramas de video configurados a:</b> <code>" + std::to_string(f) + "</code>");
-                            } else {
-                                send_message(chat_id, "<b>Cantidad invalida.</b> Por favor toca una opcion o escribe un numero entre 5 y 161.");
-                            }
-                            continue;
-                        }
-
-                        // Universal Resolution Match: if any input contains a valid resolution (e.g. "1024x1024", "1280x720"), apply it!
-                        int any_w = 0, any_h = 0;
-                        if (parse_resolution(text, any_w, any_h)) {
-                            params_.width  = any_w;
-                            params_.height = any_h;
-                            state_         = BotState::IDLE;
-                            send_message(chat_id, "<b>Resolucion configurada a:</b> <code>" + std::to_string(any_w) + "x" + std::to_string(any_h) + "</code>");
-                            continue;
-                        }
-
-                        // Interactive Generation Triggers
-                        if (lower == "crear imagen" || lower == "generate image" || lower == "/image" || lower == "/imagen") {
-                            state_ = BotState::AWAITING_PROMPT_IMG;
-                            send_message(chat_id,
-                                         "<b>Modo: Crear Imagen</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "<b>Ajustes:</b> " + std::to_string(params_.width) + "x" + std::to_string(params_.height) +
-                                         " • " + std::to_string(params_.steps) + " pasos • CFG " + std::to_string(params_.cfg) + "\n\n"
-                                         "Escribe en el chat lo que quieres que dibuje tu PS5:\n"
-                                         "<i>(Ejemplo: \"un astronauta en un bosque bioluminiscente de noche\")</i>\n\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "<i>(O toca <b>Cancelar</b> para volver al menu)</i>");
-                            continue;
-                        }
-
-                        if (lower == "crear video" || lower == "generate video") {
-                            state_ = BotState::AWAITING_PROMPT_VID;
-                            send_message(chat_id,
-                                         "<b>Modo: Crear Video</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "<b>Ajustes:</b> " + std::to_string(params_.width) + "x" + std::to_string(params_.height) +
-                                         " • " + std::to_string(params_.frames) + " cuadros • " + std::to_string(params_.steps) + " pasos\n\n"
-                                         "Escribe en el chat la escena que quieres animar en video:\n"
-                                         "<i>(Ejemplo: \"un cometa cruzando el cielo estrellado con estela luminosa\")</i>\n\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "<i>(O toca <b>Cancelar</b> para volver al menu)</i>");
-                            continue;
-                        }
-
-                        if (lower == "modo rapido (turbo)" || lower == "turbo" || lower == "modo rapido" ||
-                            text.rfind("/turbo", 0) == 0 || text.rfind("/fast", 0) == 0 || text.rfind("/rapido", 0) == 0) {
-                            state_ = BotState::IDLE;
-                            params_.steps = 4;
-                            params_.cfg = 1.0f;
-                            params_.width = 832;
-                            params_.height = 480;
-                            params_.frames = 33;
-                            send_message(chat_id,
-                                         "<b>MODO RAPIDO (TURBO) ACTIVADO</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "Configuracion hiper-optimizada para maxima velocidad:\n"
-                                         "• <b>Pasos:</b> 4 (Aceleracion instantanea por LoRA)\n"
-                                         "• <b>Escala CFG:</b> 1.0 (Sin pasos dobles redundantes)\n"
-                                         "• <b>Resolucion:</b> 832x480 (Ideal para video ultrarrapido)\n"
-                                         "• <b>Duracion:</b> 33 cuadros (~2 segundos)\n\n"
-                                         "¡Listo! Ahora escribe directamente en el chat lo que deseas generar.");
-                            continue;
-                        }
-
-                        // Prompt execution (either in awaiting state, slash command, or direct text prompt)
-                        bool is_video_cmd = (state_ == BotState::AWAITING_PROMPT_VID || text.rfind("/video", 0) == 0);
-                        bool is_img_cmd   = (state_ == BotState::AWAITING_PROMPT_IMG || text.rfind("/gen", 0) == 0);
-                        bool is_nav_phrase = (lower == "menu" || lower == "inicio" || lower == "ajustes" || lower == "configuracion" ||
-                                              lower == "modelos" || lower == "estado consola" || lower == "ayuda" ||
-                                              lower == "modo rapido (turbo)" || lower == "turbo" || lower == "modo rapido");
-                        bool is_direct_prompt = (state_ == BotState::IDLE && text.size() >= 2 && text[0] != '/' && !is_nav_phrase);
-
-                        if (is_video_cmd || is_img_cmd || is_direct_prompt) {
-                            std::string prompt;
-                            if (text.rfind("/video", 0) == 0) {
-                                prompt = trim_str(text.substr(6));
-                            } else if (text.rfind("/gen", 0) == 0) {
-                                prompt = trim_str(text.substr(4));
-                            } else {
-                                prompt = text;
-                            }
-
-                            if (prompt.empty()) {
-                                if (text.rfind("/video", 0) == 0) {
-                                    state_ = BotState::AWAITING_PROMPT_VID;
-                                    send_message(chat_id, "<b>Modo: Crear Video</b>\nPor favor escribe la escena que deseas animar:");
-                                } else {
-                                    state_ = BotState::AWAITING_PROMPT_IMG;
-                                    send_message(chat_id, "<b>Modo: Crear Imagen</b>\nPor favor escribe la descripcion de la imagen que deseas generar:");
-                                }
-                                continue;
-                            }
-
-                            state_ = BotState::IDLE;
-
-                            CompanionParams call_params = params_;
-                            if (is_video_cmd && call_params.width == 1024 && call_params.height == 1024) {
-                                call_params.width  = 832;
-                                call_params.height = 480;
-                            }
-
-                            send_message(chat_id,
-                                         "<b>Generando en tu PlayStation 5...</b>\n"
-                                         "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                         "<b>Prompt:</b> <i>\"" + html_escape(prompt) + "\"</i>\n"
-                                         "<b>Resolucion:</b> " + std::to_string(call_params.width) + "x" + std::to_string(call_params.height) +
-                                         " | <b>Pasos:</b> " + std::to_string(call_params.steps) + "\n\n"
-                                         "La GPU de tu consola esta procesando la solicitud. En breve recibiras el resultado directamente aqui...");
-
-                            if (gen_fn_) {
-                                std::string gen_err;
-                                std::string out_path = gen_fn_(prompt, call_params, gen_err);
-                                if (!gen_err.empty()) {
-                                    send_message(chat_id, "<b>Error en la generacion:</b> " + html_escape(gen_err));
-                                } else {
-                                    send_photo(chat_id, out_path, prompt);
-                                    send_message(chat_id, "<b>¡Generacion completada y entregada con exito!</b>");
-                                }
-                            } else {
-                                send_message(chat_id, "<b>Servicio de generacion no disponible en este momento.</b>");
-                            }
-                            continue;
-                        }
-
-                        // Default friendly catch-all
-                        state_ = BotState::IDLE;
-                        send_message(chat_id,
-                                     "<b>¡Hola!</b> Bienvenido a Machete AI Studio en tu PS5.\n\n"
-                                     "¿Que deseas hacer?\n"
-                                     "• Toca <b>Crear Imagen</b> y escribe lo que imaginas.\n"
-                                     "• Toca <b>Modelos</b> para ver los modelos instalados.\n"
-                                     "• Toca <b>Ajustes</b> para cambiar resolucion o pasos.");
-                    }
-                }
-            } catch (...) {
-                // Ignore parse errors from temporary malformed response
+        std::string tls_err;
+        if (!https_init(tls_err)) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                healthy_    = false;
+                last_error_ = tls_err;
             }
+            sleep_interruptible(running_, 3000);
+            continue;
         }
 
-        // Sleep briefly between polling intervals
-        for (int i = 0; i < 20 && running_; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::string token;
+        int64_t     offset = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            token  = token_;
+            offset = last_update_id_;
+        }
+        if (token.empty()) {
+            sleep_interruptible(running_, 1000);
+            continue;
+        }
+
+        const int poll_timeout = first_poll ? 0 : 25;
+        client.set_timeout(poll_timeout + 10);
+
+        std::string url = std::string(kTelegramApiBase) + token +
+                          "/getUpdates?timeout=" + std::to_string(poll_timeout);
+        if (offset > 0) {
+            url += "&offset=" + std::to_string(offset);
+        }
+
+        std::string resp_body;
+        int         status = 0;
+        std::string err;
+        const bool  ok = http_get_text(
+            client, url, [](const Url &) { return HttpHeaders{}; }, 4 * 1024 * 1024, resp_body, status, err);
+
+        if (!running_) {
+            break;
+        }
+
+        if (!ok || status != 200) {
+            std::string msg = !err.empty() ? err : ("Telegram HTTP " + std::to_string(status));
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                healthy_    = false;
+                last_error_ = msg;
+            }
+            std::fprintf(stderr, "[telegram] getUpdates failed: %s\n", msg.c_str());
+            sleep_interruptible(running_, 3000);
+            continue;
+        }
+
+        const nlohmann::json j = nlohmann::json::parse(resp_body, nullptr, false);
+        if (!j.is_object() || !j.value("ok", false) || !j.contains("result") || !j["result"].is_array()) {
+            std::string desc = j.is_object() ? j.value("description", "Malformed Telegram response")
+                                             : "Malformed JSON response";
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                healthy_    = false;
+                last_error_ = desc;
+            }
+            sleep_interruptible(running_, 3000);
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            healthy_ = true;
+            last_error_.clear();
+        }
+
+        const auto & updates = j["result"];
+
+        if (first_poll) {
+            int64_t max_id = 0;
+            for (const auto & upd : updates) {
+                const int64_t uid = upd.value("update_id", int64_t(0));
+                if (uid > max_id) {
+                    max_id = uid;
+                }
+            }
+            if (max_id > 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_update_id_ = max_id + 1;
+            }
+            first_poll = false;
+            continue;
+        }
+
+        for (const auto & upd : updates) {
+            if (!running_) {
+                break;
+            }
+            const int64_t uid = upd.value("update_id", int64_t(0));
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (uid >= last_update_id_) {
+                    last_update_id_ = uid + 1;
+                }
+            }
+
+            if (!upd.contains("message") || !upd["message"].is_object()) {
+                continue;
+            }
+            const auto & msg = upd["message"];
+            if (!msg.contains("chat") || !msg["chat"].is_object() || !msg.contains("text") || !msg["text"].is_string()) {
+                continue;
+            }
+            std::string chat_id;
+            if (msg["chat"]["id"].is_number_integer()) {
+                chat_id = std::to_string(msg["chat"]["id"].get<int64_t>());
+            } else if (msg["chat"]["id"].is_string()) {
+                chat_id = msg["chat"]["id"].get<std::string>();
+            }
+            if (chat_id.empty()) {
+                continue;
+            }
+
+            const std::string text          = msg["text"].get<std::string>();
+            const auto [cmd, arg]           = parse_command(text);
+            const std::string trimmed_text  = trim_ws(text);
+            const std::string lower_text    = ascii_lower(trimmed_text);
+
+            // Auto-pair allowed_chat_id_ only when /start arrives and no chat ID is configured yet.
+            bool authorized = false;
+            bool paired_now = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (allowed_chat_id_.empty()) {
+                    if (cmd == "/start") {
+                        allowed_chat_id_ = chat_id;
+                        authorized       = true;
+                        paired_now       = true;
+                    }
+                } else if (chat_id == allowed_chat_id_) {
+                    authorized = true;
+                }
+            }
+
+            if (!authorized) {
+                if (cmd == "/start") {
+                    send_message(chat_id, "This bot is paired to a different Chat ID.", false);
+                }
+                continue;
+            }
+
+            if (paired_now) {
+                std::fprintf(stderr, "[telegram] auto-paired chat_id=%s via /start\n", chat_id.c_str());
+            }
+
+            auto launch_generation = [&](const std::string & prompt, bool want_video) {
+                GenerateCallback gen_copy;
+                CompanionParams  params_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (generating_.load()) {
+                        state_ = BotState::IDLE;
+                        send_message(chat_id,
+                                     "A generation job is already in progress. Use /cancel to stop it or /status to check.");
+                        return;
+                    }
+                    state_       = BotState::IDLE;
+                    gen_copy     = gen_fn_;
+                    params_copy  = params_;
+                }
+
+                if (!gen_copy) {
+                    send_message(chat_id, "Generation handler is not ready.");
+                    return;
+                }
+
+                if (gen_worker_.joinable()) {
+                    gen_worker_.join();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    generating_ = true;
+                    active_job_id_.clear();
+                }
+
+                std::string ack = want_video ? "Generating video...\nPrompt: <code>" : "Generating image...\nPrompt: <code>";
+                ack += html_escape(truncate_utf8(prompt, 300)) + "</code>";
+                send_message(chat_id, ack);
+
+                gen_worker_ = std::thread([this, chat_id, prompt, want_video, params_copy, gen_copy]() {
+                    std::string active_job;
+                    std::string err;
+                    const std::string out_path = gen_copy(prompt, want_video, params_copy, active_job, err);
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        generating_ = false;
+                        active_job_id_.clear();
+                    }
+
+                    if (!running_) {
+                        return;
+                    }
+                    if (out_path.empty()) {
+                        const std::string msg_err = err.empty() ? "Unknown generation failure." : err;
+                        send_message(chat_id, "Generation failed: <code>" + html_escape(msg_err) + "</code>");
+                        return;
+                    }
+
+                    std::string upload_err;
+                    if (!send_media(chat_id, out_path, truncate_utf8(prompt, 500), &upload_err)) {
+                        send_message(chat_id,
+                                     "Output saved at <code>" + html_escape(basename_only(out_path)) +
+                                         "</code>, but Telegram upload failed: <code>" + html_escape(upload_err) + "</code>");
+                    } else {
+                        send_message(chat_id, "Done: <code>" + html_escape(basename_only(out_path)) + "</code>");
+                    }
+                });
+            };
+
+            // Explicit slash commands always work regardless of previous conversational state.
+            if (cmd == "/start" || cmd == "/help") {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = BotState::IDLE;
+                }
+                std::ostringstream help;
+                if (paired_now) {
+                    help << "Paired chat ID: <code>" << html_escape(chat_id) << "</code>\n\n";
+                }
+                help << "<b>PS5SD Companion Bot</b>\n\n"
+                     << "/img &lt;prompt&gt; - Generate an image\n"
+                     << "/vid &lt;prompt&gt; - Generate a video\n"
+                     << "/turbo - Apply fast preset / turbo LoRA\n"
+                     << "/last or /gallery - Send latest generated output\n"
+                     << "/status - PS5 status, temperatures and queue\n"
+                     << "/models - List installed models\n"
+                     << "/switch &lt;n|id&gt; - Load a model\n"
+                     << "/cancel - Cancel active generation\n"
+                     << "/settings - Configure custom steps, CFG, size, frames\n"
+                     << "/size &lt;w&gt;x&lt;h&gt; - Set custom resolution\n"
+                     << "/steps &lt;n&gt; - Set custom step count\n"
+                     << "/cfg &lt;v&gt; - Set custom CFG scale\n"
+                     << "/frames &lt;n&gt; - Set video frame count\n"
+                     << "/reset - Reset custom overrides to model defaults";
+                send_message(chat_id, help.str());
+                continue;
+            }
+
+            if (cmd == "/cancel" || lower_text == "cancel" || lower_text == "cancel job" || lower_text == "back") {
+                BotState prev_state;
+                bool     is_gen = false;
+                CancelCallback cancel_copy;
+                std::string    job_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    prev_state  = state_;
+                    state_      = BotState::IDLE;
+                    is_gen      = generating_.load();
+                    cancel_copy = cancel_fn_;
+                    job_copy    = active_job_id_;
+                }
+                if ((cmd == "/cancel" || lower_text == "cancel job") && is_gen && cancel_copy) {
+                    const bool cancelled = cancel_copy(job_copy);
+                    send_message(chat_id, cancelled ? "Cancellation requested for active job."
+                                                    : "Could not cancel active job.");
+                } else if (prev_state != BotState::IDLE) {
+                    send_message(chat_id, "Returned to main menu.");
+                } else {
+                    send_message(chat_id, is_gen ? "Job cancellation triggered." : "No active generation job.");
+                }
+                continue;
+            }
+
+            if (cmd == "/status" || lower_text == "ps5 status") {
+                StatusCallback st_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_  = BotState::IDLE;
+                    st_copy = status_fn_;
+                }
+                const std::string reply = st_copy ? st_copy() : "Status callback unavailable.";
+                send_message(chat_id, reply);
+                continue;
+            }
+
+            if (cmd == "/models" || lower_text == "switch model") {
+                ModelsCallback m_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = BotState::AWAITING_MODEL;
+                    m_copy = models_fn_;
+                }
+                std::string reply = m_copy ? m_copy() : "No model list available.";
+                reply += "\n\nSend the model number or ID, or press Back.";
+                send_message(chat_id, reply);
+                continue;
+            }
+
+            if (cmd == "/switch") {
+                if (arg.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_MODEL;
+                    }
+                    send_message(chat_id, "Usage: /switch &lt;number or model id&gt;");
+                    continue;
+                }
+                SwitchCallback sw_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_  = BotState::IDLE;
+                    sw_copy = switch_fn_;
+                }
+                if (!sw_copy) {
+                    send_message(chat_id, "Model switching is unavailable.");
+                    continue;
+                }
+                std::string err;
+                if (sw_copy(arg, err)) {
+                    send_message(chat_id, "Switching model to <code>" + html_escape(arg) + "</code>...");
+                } else {
+                    send_message(chat_id, "Model switch failed: <code>" + html_escape(err) + "</code>");
+                }
+                continue;
+            }
+
+            if (cmd == "/turbo" || lower_text == "turbo preset") {
+                TurboCallback tb_copy;
+                CompanionParams params_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_      = BotState::IDLE;
+                    tb_copy     = turbo_fn_;
+                    params_copy = params_;
+                }
+                if (!tb_copy) {
+                    send_message(chat_id, "Turbo preset helper is unavailable.");
+                    continue;
+                }
+                std::string summary;
+                const bool  applied = tb_copy(params_copy, summary);
+                if (applied) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_ = params_copy;
+                }
+                send_message(chat_id, summary);
+                continue;
+            }
+
+            if (cmd == "/last" || cmd == "/gallery" || lower_text == "last output") {
+                GalleryCallback gal_copy;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_   = BotState::IDLE;
+                    gal_copy = gallery_fn_;
+                }
+                const std::vector<std::string> items = gal_copy ? gal_copy() : std::vector<std::string>{};
+                if (items.empty()) {
+                    send_message(chat_id, "Gallery is empty.");
+                    continue;
+                }
+                const std::string & latest = items.front();
+                std::string upload_err;
+                if (!send_media(chat_id, latest, basename_only(latest), &upload_err)) {
+                    send_message(chat_id,
+                                 "Could not send latest output <code>" + html_escape(basename_only(latest)) +
+                                     "</code>: <code>" + html_escape(upload_err) + "</code>");
+                }
+                continue;
+            }
+
+            if (cmd == "/reset") {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_ = CompanionParams{};
+                    state_  = BotState::IDLE;
+                }
+                send_message(chat_id, "Custom generation overrides cleared (using loaded preset defaults).");
+                continue;
+            }
+
+            if (cmd == "/settings" || lower_text == "settings") {
+                CompanionParams p;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = BotState::SETTINGS_MENU;
+                    p      = params_;
+                }
+                std::ostringstream os;
+                os << "<b>Bot Generation Overrides</b>\n"
+                   << "Steps: " << (p.has_custom_steps ? std::to_string(p.steps) : "preset default") << "\n"
+                   << "CFG: " << (p.has_custom_cfg ? std::to_string(p.cfg) : "preset default") << "\n"
+                   << "Size: " << (p.has_custom_size ? (std::to_string(p.width) + "x" + std::to_string(p.height))
+                                                     : "preset default")
+                   << "\nFrames: " << (p.has_custom_frames ? std::to_string(p.frames) : "preset default")
+                   << "\nLoRA: " << (p.lora.empty() ? "none" : html_escape(p.lora))
+                   << "\n\nSelect a setting to override or use /reset.";
+                send_message(chat_id, os.str());
+                continue;
+            }
+
+            if (cmd == "/steps" || lower_text == "steps") {
+                if (arg.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_STEPS;
+                    }
+                    send_message(chat_id, "Send step count (1-100):");
+                    continue;
+                }
+                const int val = std::atoi(arg.c_str());
+                if (val < 1 || val > 100) {
+                    send_message(chat_id, "Invalid steps. Choose 1-100.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.steps            = val;
+                    params_.has_custom_steps = true;
+                    state_                   = BotState::IDLE;
+                }
+                send_message(chat_id, "Custom steps set to " + std::to_string(val) + ".");
+                continue;
+            }
+
+            if (cmd == "/cfg" || lower_text == "cfg") {
+                if (arg.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_CFG;
+                    }
+                    send_message(chat_id, "Send CFG scale (0.0-20.0):");
+                    continue;
+                }
+                const float val = std::strtof(arg.c_str(), nullptr);
+                if (val < 0.0f || val > 20.0f) {
+                    send_message(chat_id, "Invalid CFG. Choose 0.0-20.0.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.cfg            = val;
+                    params_.has_custom_cfg = true;
+                    state_                 = BotState::IDLE;
+                }
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.1f", val);
+                send_message(chat_id, std::string("Custom CFG set to ") + buf + ".");
+                continue;
+            }
+
+            if (cmd == "/size" || lower_text == "size") {
+                if (arg.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_SIZE;
+                    }
+                    send_message(chat_id, "Send resolution as <code>&lt;width&gt;x&lt;height&gt;</code> (e.g. 768x1024):");
+                    continue;
+                }
+                int w = 0, h = 0;
+                if (std::sscanf(arg.c_str(), "%dx%d", &w, &h) != 2 || w < 128 || h < 128 || w > 2048 || h > 2048) {
+                    send_message(chat_id, "Invalid resolution. Expected <code>&lt;width&gt;x&lt;height&gt;</code> between 128 and 2048.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.width           = w;
+                    params_.height          = h;
+                    params_.has_custom_size = true;
+                    state_                  = BotState::IDLE;
+                }
+                send_message(chat_id, "Custom resolution set to " + std::to_string(w) + "x" + std::to_string(h) + ".");
+                continue;
+            }
+
+            if (cmd == "/frames" || lower_text == "frames") {
+                if (arg.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_FRAMES;
+                    }
+                    send_message(chat_id, "Send video frame count (5-121):");
+                    continue;
+                }
+                const int val = std::atoi(arg.c_str());
+                if (val < 5 || val > 121) {
+                    send_message(chat_id, "Invalid frames. Choose 5-121.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.frames            = val;
+                    params_.has_custom_frames = true;
+                    state_                    = BotState::IDLE;
+                }
+                send_message(chat_id, "Custom video frames set to " + std::to_string(val) + ".");
+                continue;
+            }
+
+            if (cmd == "/img" || lower_text == "generate image") {
+                if (!arg.empty()) {
+                    launch_generation(arg, false);
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_PROMPT_IMG;
+                    }
+                    send_message(chat_id, "Send the image prompt now (or Cancel):");
+                }
+                continue;
+            }
+
+            if (cmd == "/vid" || lower_text == "generate video") {
+                if (!arg.empty()) {
+                    launch_generation(arg, true);
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        state_ = BotState::AWAITING_PROMPT_VID;
+                    }
+                    send_message(chat_id, "Send the video prompt now (or Cancel):");
+                }
+                continue;
+            }
+
+            if (!cmd.empty()) {
+                send_message(chat_id, "Unknown command <code>" + html_escape(cmd) + "</code>. Send /help for available commands.");
+                continue;
+            }
+
+            // State-driven non-command input
+            BotState st_now;
+            SwitchCallback sw_copy;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                st_now  = state_;
+                sw_copy = switch_fn_;
+            }
+
+            if (st_now == BotState::AWAITING_PROMPT_IMG) {
+                launch_generation(trimmed_text, false);
+                continue;
+            }
+            if (st_now == BotState::AWAITING_PROMPT_VID) {
+                launch_generation(trimmed_text, true);
+                continue;
+            }
+            if (st_now == BotState::AWAITING_MODEL) {
+                if (!sw_copy) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = BotState::IDLE;
+                    send_message(chat_id, "Model switching is unavailable.");
+                    continue;
+                }
+                std::string target = trimmed_text;
+                const size_t dot = target.find(". ");
+                if (dot != std::string::npos && is_all_digits(target.substr(0, dot))) {
+                    target = trim_ws(target.substr(dot + 2));
+                }
+                std::string err;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = BotState::IDLE;
+                }
+                if (sw_copy(target, err)) {
+                    send_message(chat_id, "Switching model to <code>" + html_escape(target) + "</code>...");
+                } else {
+                    send_message(chat_id, "Model switch failed: <code>" + html_escape(err) + "</code>");
+                }
+                continue;
+            }
+            if (st_now == BotState::AWAITING_STEPS) {
+                const int val = std::atoi(trimmed_text.c_str());
+                if (!is_all_digits(trimmed_text) || val < 1 || val > 100) {
+                    send_message(chat_id, "Invalid steps. Enter an integer 1-100 or press Back.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.steps            = val;
+                    params_.has_custom_steps = true;
+                    state_                   = BotState::SETTINGS_MENU;
+                }
+                send_message(chat_id, "Custom steps set to " + std::to_string(val) + ".");
+                continue;
+            }
+            if (st_now == BotState::AWAITING_CFG) {
+                char * endp = nullptr;
+                const float val = std::strtof(trimmed_text.c_str(), &endp);
+                if (endp == trimmed_text.c_str() || *endp != '\0' || val < 0.0f || val > 20.0f) {
+                    send_message(chat_id, "Invalid CFG. Enter 0.0-20.0 or press Back.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.cfg            = val;
+                    params_.has_custom_cfg = true;
+                    state_                 = BotState::SETTINGS_MENU;
+                }
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.1f", val);
+                send_message(chat_id, std::string("Custom CFG set to ") + buf + ".");
+                continue;
+            }
+            if (st_now == BotState::AWAITING_SIZE) {
+                int w = 0, h = 0;
+                if (std::sscanf(trimmed_text.c_str(), "%dx%d", &w, &h) != 2 ||
+                    w < 128 || h < 128 || w > 2048 || h > 2048) {
+                    send_message(chat_id, "Invalid size. Use <code>&lt;width&gt;x&lt;height&gt;</code> (e.g. 768x1024) or press Back.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.width           = w;
+                    params_.height          = h;
+                    params_.has_custom_size = true;
+                    state_                  = BotState::SETTINGS_MENU;
+                }
+                send_message(chat_id, "Custom resolution set to " + std::to_string(w) + "x" + std::to_string(h) + ".");
+                continue;
+            }
+            if (st_now == BotState::AWAITING_FRAMES) {
+                const int val = std::atoi(trimmed_text.c_str());
+                if (!is_all_digits(trimmed_text) || val < 5 || val > 121) {
+                    send_message(chat_id, "Invalid frame count. Enter 5-121 or press Back.");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    params_.frames            = val;
+                    params_.has_custom_frames = true;
+                    state_                    = BotState::SETTINGS_MENU;
+                }
+                send_message(chat_id, "Custom video frames set to " + std::to_string(val) + ".");
+                continue;
+            }
+
+            // Plain text in IDLE or SETTINGS_MENU never hijacks into size/settings: treat as direct image prompt when IDLE.
+            if (st_now == BotState::IDLE && !trimmed_text.empty()) {
+                launch_generation(trimmed_text, false);
+            } else {
+                send_message(chat_id, "Use the menu buttons or /help.");
+            }
         }
     }
 }

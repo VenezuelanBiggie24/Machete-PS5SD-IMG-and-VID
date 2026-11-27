@@ -281,7 +281,7 @@ index 0000000..d869847
 +    const std::string& p = req.path;
 +    const std::string& m = req.method;
 +    if (m == "GET" || m == "HEAD") {
-+        return p == "/" || p == "/ps5sd/v1/health" || p == "/ps5sd/v1/auth";
++        return p == "/" || p == "/ps5sd/v1/health" || p == "/ps5sd/v1/auth" || p == "/ps5sd/v1/app/icon" || p == "/ps5sd/v1/app/icon.png";
 +    }
 +    return m == "POST" && (p == "/ps5sd/v1/auth/login" || p == "/ps5sd/v1/auth/logout");
 +}

@@ -45,10 +45,11 @@
     text($('cchip-t'), t);
     text($('cchip-w'), t && w ? ' · ' + w : w);
     var chip = $('cchip');
+    var warnThresh = Number(st.thermalWarnTemp) || 80;
     if (chip) {
-      if (now && now.soc_c !== null && now.soc_c >= 80) {
+      if (now && now.soc_c !== null && now.soc_c >= warnThresh) {
         chip.classList.add('thermal-warn');
-        chip.title = 'ALERT: SoC Temperature is ' + Math.round(now.soc_c) + '°C (Safety threshold reached)';
+        chip.title = 'ALERT: SoC Temperature is ' + Math.round(now.soc_c) + ' C (threshold ' + warnThresh + ' C)';
       } else {
         chip.classList.remove('thermal-warn');
         chip.title = 'The console: temperature and power (Settings)';

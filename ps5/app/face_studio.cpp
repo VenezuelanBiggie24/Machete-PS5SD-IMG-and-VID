@@ -35,21 +35,59 @@ bool FaceStudio::has_reference_face() const {
     return fs::exists(p, ec) && fs::is_regular_file(p, ec) && fs::file_size(p, ec) > 0;
 }
 
+const char * FaceStudio::detect_mime(const std::string & bytes) {
+    if (bytes.size() >= 8 &&
+        static_cast<unsigned char>(bytes[0]) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') {
+        return "image/png";
+    }
+    if (bytes.size() >= 3 &&
+        static_cast<unsigned char>(bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(bytes[1]) == 0xD8 &&
+        static_cast<unsigned char>(bytes[2]) == 0xFF) {
+        return "image/jpeg";
+    }
+    if (bytes.size() >= 12 &&
+        bytes.compare(0, 4, "RIFF") == 0 &&
+        bytes.compare(8, 4, "WEBP") == 0) {
+        return "image/webp";
+    }
+    return nullptr;
+}
+
 bool FaceStudio::set_reference_face(const std::string & image_bytes, std::string & error) {
     if (image_bytes.empty()) {
         error = "image payload is empty";
         return false;
     }
+    if (image_bytes.size() > (16u << 20)) {
+        error = "reference image is too large (max 16 MiB)";
+        return false;
+    }
+    if (detect_mime(image_bytes) == nullptr) {
+        error = "reference image must be a valid PNG, JPEG, or WebP file";
+        return false;
+    }
     std::error_code ec;
     fs::create_directories(fs::u8path(faces_dir_), ec);
     const std::string path = face_path();
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        error = "cannot open " + path + " for writing";
+    const std::string tmp  = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "cannot open " + tmp + " for writing";
+            return false;
+        }
+        out.write(image_bytes.data(), static_cast<std::streamsize>(image_bytes.size()));
+        if (!out.good()) {
+            error = "failed writing reference face";
+            return false;
+        }
+    }
+    fs::rename(fs::u8path(tmp), fs::u8path(path), ec);
+    if (ec) {
+        error = "cannot rename " + tmp + ": " + ec.message();
         return false;
     }
-    out.write(image_bytes.data(), static_cast<std::streamsize>(image_bytes.size()));
-    out.close();
     return true;
 }
 
@@ -91,40 +129,12 @@ std::string FaceStudio::status_json() const {
     if (has) {
         bytes = static_cast<uint64_t>(fs::file_size(fs::u8path(face_path()), ec));
     }
-    const std::string pm_weights = find_photomaker_weights();
     nlohmann::json out = {
         { "has_face", has },
-        { "bytes", bytes },
-        { "photomaker_ready", !pm_weights.empty() },
-        { "photomaker_model", pm_weights }
+        { "face_ready", has },
+        { "bytes", bytes }
     };
     return out.dump();
-}
-
-void FaceStudio::inject_face_parameters(std::vector<std::string> & args, std::string & prompt) const {
-    if (!has_reference_face()) {
-        return;
-    }
-    const std::string pm_weights = find_photomaker_weights();
-    if (!pm_weights.empty()) {
-        args.push_back("--photo-maker");
-        args.push_back(pm_weights);
-        args.push_back("--pm-id-images-dir");
-        args.push_back(faces_dir_);
-        args.push_back("--pm-style-strength");
-        args.push_back("10");
-
-        // The PhotoMaker trigger word 'img' links the portrait conditioning to the prompt
-        if (prompt.find("img") == std::string::npos) {
-            prompt = prompt + " img";
-        }
-    } else {
-        // Fallback for standard diffusion / inpainting pipelines
-        args.push_back("--init-img");
-        args.push_back(face_path());
-        args.push_back("--strength");
-        args.push_back("0.45");
-    }
 }
 
 }  // namespace ps5sd

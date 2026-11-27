@@ -50,6 +50,9 @@ struct DownloaderConfig {
 // Loads the queue and starts the worker; queued files carry on.
 void downloader_start(const DownloaderConfig & config);
 
+// Updates directory paths at runtime (e.g. when switching active storage).
+void downloader_update_paths(const DownloaderConfig & config);
+
 // The title is ending: stop the transfers and save the queue as it is on disk.
 // Returns at once; the transfers' threads end on their own.
 void downloader_stop();

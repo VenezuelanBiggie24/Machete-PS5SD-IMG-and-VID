@@ -27,6 +27,10 @@
     concept: ', digital concept art, matte painting, trending on artstation, masterpiece, intricate composition, cinematic vista'
   };
 
+  function cleanPromptCommas(str) {
+    return String(str || '').replace(/,\s*,+/g, ', ').replace(/^[,\s]+|[,\s]+$/g, '');
+  }
+
   function syncAspectButtons(w, h) {
     var aspectBtns = document.querySelectorAll('.aspect-btn');
     for (var i = 0; i < aspectBtns.length; i++) {
@@ -39,22 +43,40 @@
       }
     }
   }
+  window.syncAspectGrid = function () {
+    syncAspectButtons(parseInt($('w').value, 10), parseInt($('h').value, 10));
+  };
 
   function initStudioDock() {
     // Style chips
     var chips = document.querySelectorAll('.style-chip');
+    function syncStyleChips() {
+      var curLow = ($('prompt') ? $('prompt').value : '').toLowerCase();
+      for (var ci = 0; ci < chips.length; ci++) {
+        var sk = chips[ci].getAttribute('data-style');
+        var stxt = STYLE_PRESETS[sk] ? STYLE_PRESETS[sk].replace(/^,\s*/, '').toLowerCase() : '';
+        if (stxt && curLow.indexOf(stxt) !== -1) {
+          chips[ci].classList.add('on');
+        } else {
+          chips[ci].classList.remove('on');
+        }
+      }
+    }
     for (var i = 0; i < chips.length; i++) {
       (function (btn) {
         btn.onclick = function () {
           var key = btn.getAttribute('data-style');
-          var textToAdd = STYLE_PRESETS[key];
-          if (!textToAdd) return;
+          var raw = STYLE_PRESETS[key];
+          if (!raw) return;
+          var core = raw.replace(/^,\s*/, '').trim();
           var p = $('prompt');
-          if (p.value.indexOf(textToAdd.trim()) === -1) {
-            p.value = p.value ? (p.value.trim().replace(/,+$/, '') + textToAdd) : textToAdd.replace(/^,\s*/, '');
+          var idx = p.value.toLowerCase().indexOf(core.toLowerCase());
+          if (idx === -1) {
+            var base = cleanPromptCommas(p.value);
+            p.value = base ? (base + ', ' + core) : core;
             btn.classList.add('on');
           } else {
-            p.value = p.value.replace(textToAdd, '').replace(textToAdd.trim(), '');
+            p.value = cleanPromptCommas(p.value.slice(0, idx) + p.value.slice(idx + core.length));
             btn.classList.remove('on');
           }
           fireEvent(p, 'input');
@@ -68,10 +90,20 @@
     if (magicBtn) {
       magicBtn.onclick = function () {
         var p = $('prompt');
-        var polish = ', ultra-detailed masterpiece, cinematic illumination, hyper-realistic textures, 8k octane render';
-        if (p.value.indexOf('ultra-detailed masterpiece') === -1) {
-          p.value = p.value ? (p.value.trim().replace(/,+$/, '') + polish) : polish.replace(/^,\s*/, '');
-          toast('Prompt polished with AI descriptors.');
+        var corePolish = 'ultra-detailed masterpiece, cinematic illumination, hyper-realistic textures, 8k octane render';
+        var cur = p.value || '';
+        var tokens = corePolish.split(',');
+        var toAdd = [];
+        for (var ti = 0; ti < tokens.length; ti++) {
+          var tk = tokens[ti].trim();
+          if (cur.toLowerCase().indexOf(tk.toLowerCase()) === -1) {
+            toAdd.push(tk);
+          }
+        }
+        if (toAdd.length) {
+          var base = cleanPromptCommas(cur);
+          p.value = base ? (base + ', ' + toAdd.join(', ')) : toAdd.join(', ');
+          toast('Prompt polished with quality descriptors.');
           fireEvent(p, 'input');
           persist();
         } else {
@@ -87,6 +119,7 @@
       if (clrBtn && promptEl) {
         clrBtn.style.display = promptEl.value.trim().length > 0 ? 'inline-block' : 'none';
       }
+      syncStyleChips();
     }
     if (promptEl) {
       promptEl.addEventListener('input', updateClearBtn);
@@ -162,17 +195,26 @@
       (function (fBtn) {
         fBtn.onclick = function () {
           var scenarioPrompt = fBtn.getAttribute('data-prompt');
-          if (scenarioPrompt) {
-            $('prompt').value = scenarioPrompt;
-            var enBox = $('facestudio-enable');
-            if (enBox && !enBox.checked) {
-              enBox.checked = true;
-              toggleFaceStudio();
+          if (!scenarioPrompt) return;
+          var p = $('prompt');
+          var base = p.value || '';
+          for (var j = 0; j < faceChips.length; j++) {
+            var sp = faceChips[j].getAttribute('data-prompt');
+            if (sp) {
+              var idx = base.indexOf(sp);
+              if (idx !== -1) base = base.slice(0, idx) + base.slice(idx + sp.length);
             }
-            toast('Scenario applied. Face lock engaged.');
-            fireEvent($('prompt'), 'input');
-            persist();
           }
+          base = cleanPromptCommas(base.replace(/A close-up portrait of a person/gi, ''));
+          p.value = base ? (base + ', ' + scenarioPrompt) : ('A close-up portrait of a person ' + scenarioPrompt);
+          var enBox = $('facestudio-enable');
+          if (enBox && !enBox.checked) {
+            enBox.checked = true;
+            toggleFaceStudio();
+          }
+          toast('Scenario applied. Face lock engaged.');
+          fireEvent(p, 'input');
+          persist();
         };
       })(faceChips[f]);
     }

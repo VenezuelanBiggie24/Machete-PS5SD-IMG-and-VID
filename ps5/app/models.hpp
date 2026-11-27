@@ -65,6 +65,7 @@ struct ModelEntry {
     uint64_t                                         bytes = 0;  // their size together
     std::vector<std::pair<std::string, std::string>> defaults;   // from "# defaults:", in order
     std::string                                      base;  // "# base:": the entry this preset is a variant of
+    std::string                                      default_lora;  // "# lora:": recommended LoRA filename
     std::string                                      prompt_starter;    // "# prompt:"
     std::string                                      negative_starter;  // "# negative:"
 };

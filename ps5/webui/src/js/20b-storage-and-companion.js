@@ -111,7 +111,10 @@
       var thInput = $('opt-th-thresh');
       if (thInput) {
         var tVal = data.thermal_warning_threshold || data.thermal_warn_temp;
-        if (tVal) thInput.value = tVal;
+        if (tVal) {
+          thInput.value = tVal;
+          st.thermalWarnTemp = Number(tVal) || 80;
+        }
       }
 
       updateCompanionBadge();
@@ -185,6 +188,8 @@
     function saveThresh(val) {
       var n = Math.max(70, Math.min(95, parseInt(val, 10) || 80));
       if (thIn) thIn.value = n;
+      st.thermalWarnTemp = n;
+      if (typeof drawConsole === 'function') drawConsole();
       req('POST', APP + '/settings', { thermal_warning_threshold: n, thermal_warn_temp: n }, function () {});
     }
     if (thMinus) thMinus.onclick = function () { saveThresh(parseInt(thIn.value, 10) - 1); };

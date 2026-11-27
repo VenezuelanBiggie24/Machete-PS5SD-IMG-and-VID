@@ -299,6 +299,8 @@ void ConsoleStats::set_fan(const std::string & mode, int target) {
     std::lock_guard<std::mutex> lock(mutex_);
     fan_mode_   = mode;
     fan_target_ = target;
+    fan_sent_   = 0;
+    fan_sent_at_ = -20;
 }
 
 // Tells the payload the mode (its heartbeat), and starts it when it does not
@@ -342,7 +344,11 @@ void ConsoleStats::fan_tick(double up, bool active_job) {
         status = ok ? "starting" : "no ELF loader";
     } else {
         std::lock_guard<std::mutex> lock(mutex_);
-        status = fan_sent_ >= 3 && up - fan_sent_at_ >= 20 ? "not answering" : fan_status_;
+        if (fan_status_ == "no ELF loader") {
+            status = "no ELF loader";
+        } else {
+            status = fan_sent_ >= 3 && up - fan_sent_at_ >= 20 ? "not answering" : fan_status_;
+        }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     fan_status_ = status;

@@ -110,7 +110,7 @@
     var info = infoCache[it.name];
     var j = info && info.sdcpp;
     var caption = j && j.prompt ? j.prompt.positive : (info && info.prompt ? info.prompt : (it.title || it.name));
-    req('POST', '/ps5sd/v1/app/companion/send', JSON.stringify({ file: it.name, caption: caption }), function (code, data) {
+    req('POST', '/ps5sd/v1/app/companion/send', { file: it.name, caption: caption }, function (code, data) {
       if (code === 200 && data && data.ok) {
         toast('Sent to Telegram companion bot successfully.');
       } else {

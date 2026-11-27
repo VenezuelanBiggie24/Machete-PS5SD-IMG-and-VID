@@ -115,12 +115,12 @@ void AppStatus::set_memory(double free_gib, double pool_gib) {
     s_.pool_gib = pool_gib;
 }
 
-void AppStatus::set_result(std::string path) {
+void AppStatus::set_result(std::string path, std::string thumb_path, bool is_video) {
     std::lock_guard<std::mutex> lock(mutex_);
     s_.recent.erase(std::remove_if(s_.recent.begin(), s_.recent.end(),
                                    [&](const Result & r) { return r.path == path; }),
                     s_.recent.end());
-    s_.recent.insert(s_.recent.begin(), Result{ path, s_.prompt });
+    s_.recent.insert(s_.recent.begin(), Result{ path, s_.prompt, std::move(thumb_path), is_video });
     if (s_.recent.size() > kResults) {
         s_.recent.resize(kResults);
     }
@@ -128,14 +128,14 @@ void AppStatus::set_result(std::string path) {
     s_.result = std::move(path);
 }
 
-void AppStatus::add_existing_result(std::string path, std::string prompt) {
+void AppStatus::add_existing_result(std::string path, std::string prompt, std::string thumb_path, bool is_video) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto & r : s_.recent) {
         if (r.path == path) {
             return;
         }
     }
-    s_.recent.push_back(Result{ std::move(path), std::move(prompt) });
+    s_.recent.push_back(Result{ std::move(path), std::move(prompt), std::move(thumb_path), is_video });
     if (s_.recent.size() > kResults) {
         s_.recent.resize(kResults);
     }
@@ -154,6 +154,13 @@ void AppStatus::set_api_key(std::string key) {
 void AppStatus::set_tv_images(bool shown) {
     std::lock_guard<std::mutex> lock(mutex_);
     s_.tv_images = shown;
+}
+
+void AppStatus::set_ui_settings(bool screensaver, int timeout_s, float warn_temp) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    s_.screensaver_enabled = screensaver;
+    s_.screensaver_timeout_s = std::max(10, timeout_s);
+    s_.thermal_warn_temp = std::clamp(warn_temp, 60.0f, 100.0f);
 }
 
 void AppStatus::set_address(std::string address) {

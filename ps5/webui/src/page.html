@@ -589,7 +589,7 @@
       <label class="opt"><input type="checkbox" id="opt-tv"> Show images and prompts on the TV</label>
     </section>
     <section class="panel" id="pnl-storage">
-      <div class="ph"><h2>Storage & USB Devices</h2><button type="button" class="info" id="storage-refresh-btn" title="Scan Storage">Scan</button></div>
+      <div class="ph"><h2>Storage & USB Devices</h2><button type="button" class="ghost sml" id="storage-refresh-btn" title="Scan Storage">Scan</button></div>
       <div class="hint" id="storage-active-desc">Active Storage: Internal (/data)</div>
       <div id="storage-devices-list" class="storage-list"></div>
       <label class="opt" style="margin-top:0.8rem"><input type="checkbox" id="opt-usb-enable"> Enable External USB Drives</label>
@@ -617,7 +617,7 @@
       <label class="opt"><input type="checkbox" id="opt-tg-enable"> Enable Telegram Companion Bot</label>
       <div id="tg-config-box" style="display:none;margin-top:0.8rem">
         <label for="opt-tg-token">Bot Token (from @BotFather)</label>
-        <input type="text" id="opt-tg-token" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" autocomplete="off">
+        <input type="password" id="opt-tg-token" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" autocomplete="off">
         <label for="opt-tg-chat" style="margin-top:0.5rem">Authorized Chat ID (optional lock)</label>
         <input type="text" id="opt-tg-chat" placeholder="Your Telegram user or chat ID" autocomplete="off">
         <div class="btnrow" style="margin-top:0.8rem">
@@ -700,6 +700,8 @@
     <h2 id="help-console">The console's readings</h2>
     <p>A PS5 app may not read the temperature, the power or the fan. A payload may: PS5SD brings Marice's ps5-exporter and starts it through the ELF loader (port 9021) when it does not run yet. It keeps running after PS5SD closes, until the console restarts. Without an ELF loader these three stay empty.</p>
     <p>The temperature is the hottest of the chip's sensors; the power is the whole chip's (CPU, GPU and memory). The fan shows how hard it is driven, from 0 to 100%; its speed cannot be read. CPU is what PS5SD itself uses of the console's CPUs. GPU busy is the share of the time an image or video is made: the GPU has no reading of its own.</p>
+    <h2 id="help-fan">Fan modes</h2>
+    <p>When a fan payload is loaded, PS5SD can adjust the console's cooling profile: <strong>Quiet</strong> allows higher temperatures for lower noise, <strong>Balanced</strong> keeps stock fan behavior, <strong>Cool</strong> ramps fan duty earlier to lower APU temperatures, and <strong>Manual</strong> targets a specific °C limit (70–95 °C).</p>
   </div>
   <div class="doc" id="doc"></div>
 </section>

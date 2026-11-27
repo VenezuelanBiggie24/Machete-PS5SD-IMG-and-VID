@@ -39,6 +39,9 @@ class GalleryLabels {
     // {"labels": {"<file>": {"title", "tags"}}}: every file that has a name or tags.
     std::string all_json() const;
 
+    // Reads the existing label for a file (empty GalleryLabel and false if none).
+    bool get(const std::string & file, GalleryLabel & out) const;
+
     // Sets the name and tags of a file of the gallery: a name of one line (at
     // most 100 characters), at most 20 tags of at most 40 characters each,
     // without commas; a tag that is there already (in any case) counts once.

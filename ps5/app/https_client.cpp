@@ -202,27 +202,23 @@ bool random_bytes(unsigned char * out, size_t n) {
 bool https_init(std::string & error) {
     std::lock_guard<std::mutex> lock(g_init_mutex);
     if (g_init_done) {
-        error = g_init_error;
-        return g_init_error.empty();
+        return true;
     }
-    g_init_done = true;
     int rc      = 0;
 #ifdef __PROSPERO__
-    // As PS5LM's title does before its HTTP library; a second sceNetInit in
-    // the process (sd-server's sockets do not call it) is harmless.
     sceNetInit();
-    g_net_pool = sceNetPoolCreate("ps5sd-dl", 64 * 1024, 0);
     if (g_net_pool < 0) {
-        char text[96];
-        std::snprintf(text, sizeof(text), "sceNetPoolCreate 0x%08x", (unsigned) g_net_pool);
-        g_init_error = text;
-        error        = g_init_error;
-        return false;
+        g_net_pool = sceNetPoolCreate("ps5sd-dl", 64 * 1024, 0);
+        if (g_net_pool < 0) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "sceNetPoolCreate 0x%08x", (unsigned) g_net_pool);
+            error = text;
+            return false;
+        }
     }
 #endif
     if (const psa_status_t st = psa_crypto_init(); st != PSA_SUCCESS) {
-        g_init_error = "psa_crypto_init " + std::to_string(st);
-        error        = g_init_error;
+        error = "psa_crypto_init " + std::to_string(st);
         return false;
     }
     mbedtls_entropy_init(&g_entropy);
@@ -232,8 +228,7 @@ bool https_init(std::string & error) {
     static const char kPers[] = "ps5sd-downloader";
     if ((rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
                                     reinterpret_cast<const unsigned char *>(kPers), sizeof(kPers) - 1)) != 0) {
-        g_init_error = tls_error("mbedtls_ctr_drbg_seed", rc);
-        error        = g_init_error;
+        error = tls_error("mbedtls_ctr_drbg_seed", rc);
         return false;
     }
 #ifdef PS5SD_HAVE_EMBEDDED_CA
@@ -251,19 +246,18 @@ bool https_init(std::string & error) {
 #endif
     // A positive result counts certificates that did not parse; the rest are kept.
     if (rc < 0 || g_ca.version == 0) {
-        g_init_error = rc < 0 ? tls_error("the CA list", rc) : "the CA list is empty";
-        error        = g_init_error;
+        error = rc < 0 ? tls_error("the CA list", rc) : "the CA list is empty";
         return false;
     }
     if ((rc = mbedtls_ssl_config_defaults(&g_conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                           MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
-        g_init_error = tls_error("mbedtls_ssl_config_defaults", rc);
-        error        = g_init_error;
+        error = tls_error("mbedtls_ssl_config_defaults", rc);
         return false;
     }
     mbedtls_ssl_conf_authmode(&g_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&g_conf, &g_ca, nullptr);
     mbedtls_ssl_conf_rng(&g_conf, mbedtls_ctr_drbg_random, &g_drbg);
+    g_init_done = true;
     return true;
 }
 
@@ -294,12 +288,17 @@ struct HttpClient::Conn {
     // Some bytes from the connection: >0, 0 at its end, <0 on an error (msg set).
     int raw_read(char * dst, size_t max, std::string & msg) {
         if (!tls) {
-            const ssize_t n = ::recv(fd, dst, max, 0);
-            if (n < 0) {
-                msg = std::string("recv: ") + std::strerror(errno);
-                return -1;
+            for (;;) {
+                const ssize_t n = ::recv(fd, dst, max, 0);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n < 0) {
+                    msg = std::string("recv: ") + std::strerror(errno);
+                    return -1;
+                }
+                return static_cast<int>(n);
             }
-            return static_cast<int>(n);
         }
         for (;;) {
             const int n = mbedtls_ssl_read(&ssl, reinterpret_cast<unsigned char *>(dst), max);
@@ -322,12 +321,12 @@ struct HttpClient::Conn {
         }
     }
 
-    bool write_all(const std::string & data, std::string & msg) {
+    bool write_buf(const char * ptr, size_t len, std::string & msg) {
         size_t off = 0;
-        while (off < data.size()) {
+        while (off < len) {
             int n;
             if (tls) {
-                n = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char *>(data.data() + off), data.size() - off);
+                n = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char *>(ptr + off), len - off);
                 if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
                     continue;
                 }
@@ -336,15 +335,26 @@ struct HttpClient::Conn {
                     return false;
                 }
             } else {
-                n = static_cast<int>(::send(fd, data.data() + off, data.size() - off, kSendFlags));
+                n = static_cast<int>(::send(fd, ptr + off, len - off, kSendFlags));
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
                 if (n < 0) {
                     msg = std::string("send: ") + std::strerror(errno);
                     return false;
                 }
             }
+            if (n == 0) {
+                msg = "connection closed during write";
+                return false;
+            }
             off += static_cast<size_t>(n);
         }
         return true;
+    }
+
+    bool write_all(const std::string & data, std::string & msg) {
+        return write_buf(data.data(), data.size(), msg);
     }
 
     // Up to max bytes, the buffered ones first.
@@ -412,24 +422,24 @@ bool HttpClient::request(const std::string & method, const Url & url, const Http
         req += ":" + std::to_string(url.port);
     }
     req += "\r\n";
-    bool has_agent = false;
+    bool has_agent = false, has_cl = false;
     for (const auto & h : headers) {
         req += h.first + ": " + h.second + "\r\n";
-        has_agent = has_agent || lower(h.first) == "user-agent";
+        const std::string lk = lower(h.first);
+        has_agent = has_agent || lk == "user-agent";
+        has_cl    = has_cl || lk == "content-length";
     }
     if (!has_agent) {
         req += "User-Agent: PS5SD\r\n";
     }
-    if (!req_body.empty() || method == "POST") {
+    if (!has_cl && (!req_body.empty() || method == "POST")) {
         req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
     }
     req += "Accept: */*\r\nConnection: keep-alive\r\n\r\n";
-    if (!req_body.empty()) {
-        req += req_body;
-    }
+    const bool idempotent = (method == "GET" || method == "HEAD" || method == "OPTIONS");
 
-    // A kept connection may have been closed by the server meanwhile: one
-    // more try on a new connection when nothing came back on it.
+    // A kept connection may have been closed by the server meanwhile: retry on
+    // write failure, or on read failure for idempotent requests only.
     for (int attempt = 0; attempt < 2; attempt++) {
         const bool reused = conn_ && conn_->host == url.host && conn_->port == url.port && conn_->tls == tls;
         if (!reused) {
@@ -500,42 +510,60 @@ bool HttpClient::request(const std::string & method, const Url & url, const Http
             }
         }
         Conn & c = *conn_;
-        std::string status_line;
-        if (!c.write_all(req, error) || !c.read_line(status_line, error)) {
+        if (!c.write_all(req, error) || (!req_body.empty() && !c.write_all(req_body, error))) {
             conn_.reset();
             if (reused) {
                 continue;
             }
             return false;
         }
-        // HTTP/1.1 206 Partial Content
-        const size_t sp = status_line.find(' ');
-        if (status_line.compare(0, 5, "HTTP/") != 0 || sp == std::string::npos) {
-            error = "not an HTTP response: " + status_line.substr(0, 60);
-            conn_.reset();
-            return false;
+        bool keep = true;
+        for (;;) {
+            out = HttpResponse{};
+            std::string status_line;
+            if (!c.read_line(status_line, error)) {
+                conn_.reset();
+                if (reused && idempotent) {
+                    goto retry_attempt;
+                }
+                return false;
+            }
+            const size_t sp = status_line.find(' ');
+            if (status_line.compare(0, 5, "HTTP/") != 0 || sp == std::string::npos) {
+                error = "not an HTTP response: " + status_line.substr(0, 60);
+                conn_.reset();
+                return false;
+            }
+            out.status = std::atoi(status_line.c_str() + sp + 1);
+            keep = status_line.compare(0, 8, "HTTP/1.0") != 0;
+            size_t header_bytes = 0;
+            for (std::string line;;) {
+                if (!c.read_line(line, error)) {
+                    conn_.reset();
+                    return false;
+                }
+                if (line.empty()) {
+                    break;
+                }
+                header_bytes += line.size();
+                if (header_bytes > kMaxHeaderBytes) {
+                    error = "the response's headers are too long";
+                    conn_.reset();
+                    return false;
+                }
+                const size_t colon = line.find(':');
+                if (colon != std::string::npos) {
+                    out.headers.emplace_back(lower(trim(line.substr(0, colon))), trim(line.substr(colon + 1)));
+                }
+            }
+            if (out.status >= 100 && out.status < 200) {
+                continue;  // skip interim 1xx (e.g. 100 Continue) and read final status
+            }
+            break;
         }
-        out.status = std::atoi(status_line.c_str() + sp + 1);
-        bool keep  = status_line.compare(0, 8, "HTTP/1.0") != 0;
-        size_t header_bytes = 0;
-        for (std::string line;;) {
-            if (!c.read_line(line, error)) {
-                conn_.reset();
-                return false;
-            }
-            if (line.empty()) {
-                break;
-            }
-            header_bytes += line.size();
-            if (header_bytes > kMaxHeaderBytes) {
-                error = "the response's headers are too long";
-                conn_.reset();
-                return false;
-            }
-            const size_t colon = line.find(':');
-            if (colon != std::string::npos) {
-                out.headers.emplace_back(lower(trim(line.substr(0, colon))), trim(line.substr(colon + 1)));
-            }
+        if (false) {
+        retry_attempt:
+            continue;
         }
         const std::string length  = out.header("content-length");
         const bool        chunked = lower(out.header("transfer-encoding")).find("chunked") != std::string::npos;
@@ -545,8 +573,7 @@ bool HttpClient::request(const std::string & method, const Url & url, const Http
         if (lower(out.header("connection")).find("close") != std::string::npos) {
             keep = false;
         }
-        const bool no_body = method == "HEAD" || out.status == 204 || out.status == 304 ||
-                             (out.status >= 100 && out.status < 200);
+        const bool no_body = method == "HEAD" || out.status == 204 || out.status == 304;
         if (no_body) {
             if (!keep) {
                 conn_.reset();
@@ -714,8 +741,10 @@ bool http_post_bytes(HttpClient & client, const std::string & url_str, const std
     }
     HttpResponse res;
     response_text.clear();
+    bool too_big = false;
     const auto on_body = [&](const char * bytes, size_t n) {
         if (response_text.size() + n > (10u << 20)) {
+            too_big = true;
             return false;
         }
         response_text.append(bytes, n);
@@ -726,7 +755,18 @@ bool http_post_bytes(HttpClient & client, const std::string & url_str, const std
         return false;
     }
     status = res.status;
-    return status == 200;
+    if (too_big) {
+        error = "response too large";
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        error = "HTTP " + std::to_string(status);
+        if (!response_text.empty()) {
+            error += ": " + response_text.substr(0, 200);
+        }
+        return false;
+    }
+    return true;
 }
 
 }  // namespace ps5sd

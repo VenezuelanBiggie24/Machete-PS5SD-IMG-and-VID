@@ -1,71 +1,129 @@
+diff --git a/src/core/input.hpp b/src/core/input.hpp
+index a1128cb..84775f6 100644
+--- a/src/core/input.hpp
++++ b/src/core/input.hpp
+@@ -42,6 +42,9 @@ struct PadSample
+     std::uint8_t right_y = 128;
+     std::uint8_t l2 = 0;
+     std::uint8_t r2 = 0;
++    bool touch_active = false;
++    std::uint16_t touch_x = 0;
++    std::uint16_t touch_y = 0;
+     bool connected = false;
+     std::uint64_t timestamp_us = 0;
+ };
 diff --git a/src/platform/ps5/pad.cpp b/src/platform/ps5/pad.cpp
-index f526e38..d3b3f0a 100644
+index f526e38..f2bf756 100644
 --- a/src/platform/ps5/pad.cpp
 +++ b/src/platform/ps5/pad.cpp
-@@ -8,10 +8,58 @@
- 
- #include <cstddef>
- #include <cstdint>
-+#include <cstring>
-+#include <dlfcn.h>
- 
+@@ -12,7 +12,69 @@
  namespace
  {
  
+-// scePadRead sample layout (120 bytes), as typed in ProsperoLight.
 +struct ScePadTriggerEffectFeedbackParam
 +{
 +    std::uint8_t position;
 +    std::uint8_t strength;
-+    std::uint8_t reserved[6];
++    std::uint8_t padding[46];
 +};
++static_assert(sizeof(ScePadTriggerEffectFeedbackParam) == 48);
 +
 +struct ScePadTriggerEffectWeaponParam
 +{
 +    std::uint8_t startPosition;
 +    std::uint8_t endPosition;
 +    std::uint8_t strength;
-+    std::uint8_t reserved[5];
++    std::uint8_t padding[45];
 +};
++static_assert(sizeof(ScePadTriggerEffectWeaponParam) == 48);
 +
 +struct ScePadTriggerEffectVibrationParam
 +{
 +    std::uint8_t position;
-+    std::uint8_t amplitude;
 +    std::uint8_t frequency;
-+    std::uint8_t reserved[5];
++    std::uint8_t amplitude;
++    std::uint8_t padding[45];
 +};
++static_assert(sizeof(ScePadTriggerEffectVibrationParam) == 48);
 +
 +union ScePadTriggerEffectCommandData
 +{
 +    ScePadTriggerEffectFeedbackParam feedbackParam;
 +    ScePadTriggerEffectWeaponParam weaponParam;
 +    ScePadTriggerEffectVibrationParam vibrationParam;
-+    std::uint8_t raw[8];
++    std::uint8_t raw[48];
 +};
++static_assert(sizeof(ScePadTriggerEffectCommandData) == 48);
 +
 +struct ScePadTriggerEffectCommand
 +{
 +    std::uint32_t mode;
++    std::uint8_t padding[4];
 +    ScePadTriggerEffectCommandData commandData;
-+    std::uint8_t reserved[4];
 +};
++static_assert(sizeof(ScePadTriggerEffectCommand) == 56);
 +
 +struct ScePadTriggerEffectParam
 +{
-+    std::uint32_t triggerMask;
++    std::uint8_t triggerMask;
++    std::uint8_t padding[7];
 +    ScePadTriggerEffectCommand command[2];
 +};
++static_assert(sizeof(ScePadTriggerEffectParam) == 120);
 +
 +using ScePadSetTriggerEffectFn = int (*)(int handle, const ScePadTriggerEffectParam *param);
 +
- // scePadRead sample layout (120 bytes), as typed in ProsperoLight.
++struct RawTouchPoint
++{
++    std::uint16_t x;
++    std::uint16_t y;
++    std::uint8_t id;
++    std::uint8_t pad[3];
++};
++static_assert(sizeof(RawTouchPoint) == 8);
++
++// scePadRead sample layout (120 bytes), matching Prospero/Orbis ScePadData ABI.
  struct RawPadSample
  {
-@@ -122,6 +170,54 @@ void Pad::set_light_bar(std::uint8_t r, std::uint8_t g, std::uint8_t b)
+     std::uint32_t buttons;
+@@ -22,7 +84,11 @@ struct RawPadSample
+     std::uint8_t right_y;
+     std::uint8_t l2;
+     std::uint8_t r2;
+-    std::uint8_t reserved0[66];
++    std::uint8_t motion_and_reserved[42];
++    std::uint8_t touch_num;
++    std::uint8_t touch_pad[3];
++    RawTouchPoint touch[2];
++    std::uint8_t reserved_after_touch[4];
+     std::int32_t connected;
+     std::uint64_t timestamp_us;
+     std::uint8_t extension[16];
+@@ -30,6 +96,7 @@ struct RawPadSample
+     std::uint8_t reserved1[15];
+ };
+ static_assert(sizeof(RawPadSample) == 120);
++static_assert(offsetof(RawPadSample, touch_num) == 0x34);
+ static_assert(offsetof(RawPadSample, connected) == 0x4c);
+ static_assert(offsetof(RawPadSample, timestamp_us) == 0x50);
+ static_assert(offsetof(RawPadSample, connected_count) == 0x68);
+@@ -56,6 +123,9 @@ struct PadColor
+ 
+ extern "C"
+ {
++    int sceKernelLoadStartModule(const char *path, std::size_t args, const void *argp, std::uint32_t flags,
++                                 const void *opt, int *res);
++    int sceKernelDlsym(int handle, const char *symbol, void **addrp);
+     int sceUserServiceInitialize(const void *params);
+     int sceUserServiceTerminate(void);
+     int sceUserServiceGetInitialUser(int *user);
+@@ -122,6 +192,76 @@ void Pad::set_light_bar(std::uint8_t r, std::uint8_t g, std::uint8_t b)
          sys::log("[HUI] pad scePadSetLightBar=0x%08x", static_cast<unsigned>(result));
  }
  
-+void Pad::set_trigger_effect(std::uint32_t trigger_mask, std::uint32_t mode, std::uint8_t start_pos, std::uint8_t end_pos, std::uint8_t strength)
++void Pad::set_trigger_effect(std::uint32_t trigger_mask, std::uint32_t mode, std::uint8_t start_pos,
++                             std::uint8_t end_pos, std::uint8_t strength)
 +{
 +    if (handle_ < 0)
 +        return;
@@ -74,32 +132,53 @@ index f526e38..d3b3f0a 100644
 +    static bool s_triggerResolved = false;
 +    if (!s_triggerResolved)
 +    {
-+        s_setTriggerEffect = reinterpret_cast<ScePadSetTriggerEffectFn>(dlsym(RTLD_DEFAULT, "scePadSetTriggerEffect"));
 +        s_triggerResolved = true;
++        int mod = sceKernelLoadStartModule("libScePad.sprx", 0, nullptr, 0, nullptr, nullptr);
++        if (mod < 0)
++            mod = sceKernelLoadStartModule("/system/common/lib/libScePad.sprx", 0, nullptr, 0, nullptr, nullptr);
++        if (mod >= 0)
++        {
++            void *sym = nullptr;
++            if (sceKernelDlsym(mod, "scePadSetTriggerEffect", &sym) == 0 && sym != nullptr)
++                s_setTriggerEffect = reinterpret_cast<ScePadSetTriggerEffectFn>(sym);
++        }
++        sys::log("[HUI] pad scePadSetTriggerEffect resolve mod=0x%x fn=%p",
++                 static_cast<unsigned>(mod), reinterpret_cast<const void *>(s_setTriggerEffect));
 +    }
 +
 +    if (!s_setTriggerEffect)
 +        return;
 +
 +    ScePadTriggerEffectParam param{};
-+    param.triggerMask = trigger_mask;
++    param.triggerMask = static_cast<std::uint8_t>(trigger_mask & 0x03u);
++
++    const auto clamp_u8 = [](std::uint8_t v, std::uint8_t lo, std::uint8_t hi) -> std::uint8_t {
++        return v < lo ? lo : (v > hi ? hi : v);
++    };
 +
 +    for (int i = 0; i < 2; ++i)
 +    {
-+        if ((trigger_mask & (1 << i)) != 0)
++        if ((trigger_mask & (1u << i)) == 0)
++            continue;
++        param.command[i].mode = mode;
++        if (mode == 1) // FEEDBACK: continuous resistance from start_pos
 +        {
-+            param.command[i].mode = mode;
-+            if (mode == 2) // WEAPON mode: snap/break
-+            {
-+                param.command[i].commandData.weaponParam.startPosition = start_pos;
-+                param.command[i].commandData.weaponParam.endPosition   = end_pos;
-+                param.command[i].commandData.weaponParam.strength      = strength;
-+            }
-+            else if (mode == 1) // FEEDBACK mode: continuous resistance
-+            {
-+                param.command[i].commandData.feedbackParam.position = start_pos;
-+                param.command[i].commandData.feedbackParam.strength = strength;
-+            }
++            param.command[i].commandData.feedbackParam.position = clamp_u8(start_pos, 0, 9);
++            param.command[i].commandData.feedbackParam.strength = clamp_u8(strength, 0, 8);
++        }
++        else if (mode == 2) // WEAPON: crisp two-stage snap/break
++        {
++            const std::uint8_t sp = clamp_u8(start_pos, 2, 7);
++            const std::uint8_t ep = clamp_u8(end_pos, static_cast<std::uint8_t>(sp + 1), 8);
++            param.command[i].commandData.weaponParam.startPosition = sp;
++            param.command[i].commandData.weaponParam.endPosition = ep;
++            param.command[i].commandData.weaponParam.strength = clamp_u8(strength, 0, 8);
++        }
++        else if (mode == 3) // VIBRATION: frequency pulse
++        {
++            param.command[i].commandData.vibrationParam.position = clamp_u8(start_pos, 0, 9);
++            param.command[i].commandData.vibrationParam.frequency = end_pos;
++            param.command[i].commandData.vibrationParam.amplitude = clamp_u8(strength, 0, 8);
 +        }
 +    }
 +
@@ -116,7 +195,7 @@ index f526e38..d3b3f0a 100644
  void Pad::rumble(float strength, float seconds)
  {
      if (handle_ < 0 || strength <= 0.0f || seconds <= 0.0f)
-@@ -152,6 +248,7 @@ void Pad::close()
+@@ -152,6 +292,7 @@ void Pad::close()
  {
      if (handle_ >= 0)
      {
@@ -124,18 +203,32 @@ index f526e38..d3b3f0a 100644
          const PadVibration stop{0, 0};
          scePadSetVibration(handle_, &stop);
          scePadClose(handle_);
+@@ -187,6 +328,12 @@ std::size_t Pad::read(std::span<PadSample> out)
+         s.right_y = r.right_y;
+         s.l2 = r.l2;
+         s.r2 = r.r2;
++        s.touch_active = (r.touch_num > 0);
++        if (s.touch_active)
++        {
++            s.touch_x = r.touch[0].x;
++            s.touch_y = r.touch[0].y;
++        }
+         s.connected = r.connected != 0;
+         s.timestamp_us = r.timestamp_us;
+     }
 diff --git a/src/platform/ps5/pad.hpp b/src/platform/ps5/pad.hpp
-index ab535e7..01873a6 100644
+index ab535e7..2ce7c6b 100644
 --- a/src/platform/ps5/pad.hpp
 +++ b/src/platform/ps5/pad.hpp
-@@ -41,6 +41,12 @@ class Pad
+@@ -41,6 +41,13 @@ class Pad
      // Call once per frame: ends a rumble whose time is up.
      void tick(float dt);
  
-+    // Configures DualSense adaptive trigger feedback.
++    // Configures DualSense adaptive trigger feedback via libScePad.sprx.
 +    // trigger_mask: 1 = L2, 2 = R2, 3 = both
-+    // mode: 0 = OFF, 1 = FEEDBACK (continuous resistance), 2 = WEAPON (crisp tactile snap)
-+    void set_trigger_effect(std::uint32_t trigger_mask, std::uint32_t mode, std::uint8_t start_pos, std::uint8_t end_pos, std::uint8_t strength);
++    // mode: 0 = OFF, 1 = FEEDBACK (continuous resistance), 2 = WEAPON (snap/break), 3 = VIBRATION
++    void set_trigger_effect(std::uint32_t trigger_mask, std::uint32_t mode, std::uint8_t start_pos,
++                            std::uint8_t end_pos, std::uint8_t strength);
 +    void reset_trigger_effect();
 +
    private:
