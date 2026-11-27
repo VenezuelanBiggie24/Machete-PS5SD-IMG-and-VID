@@ -30,7 +30,7 @@ Machete AI Studio 1.2.5 is a comprehensive stability and feature-completion rele
 
 Install from the homebrew store (Machete AI Studio, PPSA99699), or unpack `PPSA99699.zip` into `/data/homebrew/` on the console and let ShadowMountPlus scan. Requirements: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv on 2121 optional.
 
-Credits: PS5SD by Darkatek7 (Heel Tobias), stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), Machete Studio additions by VenezuelanBiggie24.
+Credits: PS5SD by Darkatek7, stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), Machete Studio additions by VenezuelanBiggie24.
 
 ----
 
@@ -61,4 +61,4 @@ Machete AI Studio 1.2.5 es una actualizacion integral de estabilidad y correccio
 
 Instala desde la tienda homebrew (Machete AI Studio, PPSA99699), o descomprime `PPSA99699.zip` en `/data/homebrew/` en la consola y deja que ShadowMountPlus escanee. Requisitos: kstuff-lite, ShadowMountPlus, elfldr; ftpsrv en puerto 2121 opcional.
 
-Creditos: PS5SD por Darkatek7 (Heel Tobias), stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), mejoras de Machete Studio por VenezuelanBiggie24.
+Creditos: PS5SD por Darkatek7, stable-diffusion.cpp (ggerganov / leejet), ps5-exporter (Marice), mejoras de Machete Studio por VenezuelanBiggie24.

@@ -1917,7 +1917,7 @@ std::string companion_generate(const std::string & prompt, bool want_video, cons
                                 f.close();
                                 out = fb_path;
                                 set_companion_output(out);
-                                g_status.set_result(out, prompt);
+                                g_status.set_result(out);
                             }
                         }
                     }
@@ -2976,7 +2976,7 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
                     }
                 }
                 const std::string thumb = is_vid ? video_thumb_for(kOutputs, path) : std::string();
-                g_status.set_result(path, prompt_txt, thumb, is_vid);
+                g_status.set_result(path, thumb, is_vid);
             }
             if (first.empty()) {
                 first = path;
